@@ -518,6 +518,7 @@ sheetsRouter.post('/:id/import/google-sheets', sheetsGate, async (req, res) => {
     const status = dataRows.length === 0 || (imported === 0 && rejected === 0) ? 'empty' : rejected > 0 ? 'partial' : 'success'
     results.push({
       title,
+      sheetId: sheet.id,
       gid: tab.gid,
       status,
       imported,

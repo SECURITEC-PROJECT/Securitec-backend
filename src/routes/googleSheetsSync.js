@@ -5,6 +5,7 @@ import { prisma } from '../config/prisma.js'
 import { HttpError } from '../middleware/errors.js'
 
 export const googleSheetsSyncRouter = Router()
+export const googleSheetsSyncSetupRouter = Router()
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -104,6 +105,43 @@ googleSheetsSyncRouter.get('/:sheetId/sheet', async (req, res) => {
   res.json({
     sheetName: sheet.name,
     headers: columns.map((column) => column.label),
+    rowIds: rows.map((row) => row.id),
     rows: values,
   })
+})
+
+// Mark rows position
+googleSheetsSyncRouter.post('/:sheetId/mark', async (req, res) => {
+  authorize(req)
+  if (!UUID.test(req.params.sheetId)) throw new HttpError(400, 'Identifiant de feuille invalide.')
+  const gid = req.body?.gid == null ? null : String(req.body.gid).slice(0, 40)
+  const sheetName = typeof req.body?.sheetName === 'string' ? req.body.sheetName.slice(0, 160) : null
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : []
+  const operations = rows.map((entry) => {
+    const rowId = typeof entry?.rowId === 'string' ? entry.rowId : ''
+    const rowIndex = Number(entry?.rowIndex)
+    if (!UUID.test(rowId) || !Number.isInteger(rowIndex) || rowIndex < 2) return null
+    return prisma.sheetRow.updateMany({
+      where: { id: rowId, sheetId: req.params.sheetId },
+      data: { sourceSheetGid: gid, sourceSheetName: sheetName, sourceRowIndex: rowIndex },
+    })
+  }).filter(Boolean)
+  if (operations.length > 0) await prisma.$transaction(operations)
+  res.json({ marked: operations.length })
+})
+
+// Setup route
+googleSheetsSyncSetupRouter.post('/:sheetId/setup', async (req, res) => {
+  if (!UUID.test(req.params.sheetId)) throw new HttpError(400, 'Identifiant de feuille invalide.')
+  const sheet = await prisma.postSheet.findFirst({
+    where: { id: req.params.sheetId, active: true, ...(req.access.profile !== 1 ? { post: { siteId: req.access.siteId } } : {}) },
+    include: { post: { select: { siteId: true } } },
+  })
+  if (!sheet) throw new HttpError(404, 'Feuille introuvable ou hors de votre site.')
+
+  const apiBaseUrl = typeof req.body?.apiBaseUrl === 'string' ? req.body.apiBaseUrl.trim().replace(/\/$/, '') : ''
+  if (!/^https?:\/\//i.test(apiBaseUrl)) throw new HttpError(400, 'URL API invalide.')
+  if (!env.googleSheetsSyncKey) throw new HttpError(503, 'La synchronisation Google Sheets n’est pas configurée.')
+
+  res.json({ apiBaseUrl, syncKey: env.googleSheetsSyncKey, sheetId: sheet.id })
 })

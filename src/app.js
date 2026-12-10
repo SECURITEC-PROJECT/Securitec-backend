@@ -15,7 +15,7 @@ import { rolesRouter } from './routes/roles.js'
 import { sheetsRouter } from './routes/sheets.js'
 import { sitesRouter } from './routes/sites.js'
 import { usersRouter } from './routes/users.js'
-import { googleSheetsSyncRouter } from './routes/googleSheetsSync.js'
+import { googleSheetsSyncRouter, googleSheetsSyncSetupRouter } from './routes/googleSheetsSync.js'
 
 export const app = express()
 
@@ -35,6 +35,7 @@ app.get('/api/health', async (_req, res) => {
 app.use('/api/auth', authRouter)
 app.use('/api/google-sheets-sync', googleSheetsSyncRouter)
 app.use('/api', authenticate)
+app.use('/api/google-sheets-sync', googleSheetsSyncSetupRouter)
 app.use('/api/permissions', permissionsRouter)
 app.use('/api/roles', rolesRouter)
 app.use('/api/reports', reportsRouter)
