@@ -239,6 +239,9 @@ model SheetRow {
   sheetId   String    @map("sheet_id") @db.Uuid
   sheet     PostSheet @relation(fields: [sheetId], references: [id], onDelete: Cascade)
   values    Json      @default("{}")
+  /// Traçabilité d'une ligne importée depuis Google Sheets : nom de l'onglet et identifiant (gid) d'origine.
+  sourceSheetName String? @map("source_sheet_name") @db.VarChar(160)
+  sourceSheetGid  String? @map("source_sheet_gid") @db.VarChar(40)
   createdBy String?   @map("created_by") @db.Uuid
   author    User?     @relation(fields: [createdBy], references: [id], onDelete: SetNull)
   files     SheetFile[]

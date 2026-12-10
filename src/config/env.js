@@ -8,6 +8,8 @@ export const env = {
     .split(',')
     .map((origin) => origin.trim())
     .filter(Boolean),
+  /** Facultatif : clé API Google Sheets (import des feuilles de saisie). Sans elle, seuls les documents partagés en lecture sont importables. */
+  googleSheetsApiKey: process.env.GOOGLE_SHEETS_API_KEY?.trim() || '',
 }
 
 if (!env.databaseUrl) throw new Error('DATABASE_URL est absent du fichier .env.')
