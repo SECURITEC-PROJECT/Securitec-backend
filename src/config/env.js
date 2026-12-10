@@ -10,6 +10,8 @@ export const env = {
     .filter(Boolean),
   /** Facultatif : clé API Google Sheets (import des feuilles de saisie). Sans elle, seuls les documents partagés en lecture sont importables. */
   googleSheetsApiKey: process.env.GOOGLE_SHEETS_API_KEY?.trim() || '',
+  /** Jeton séparé utilisé uniquement par Apps Script pour synchroniser les modifications. */
+  googleSheetsSyncKey: process.env.GOOGLE_SHEETS_SYNC_KEY?.trim() || ''
 }
 
 if (!env.databaseUrl) throw new Error('DATABASE_URL est absent du fichier .env.')

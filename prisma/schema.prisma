@@ -248,6 +248,7 @@ model SheetRow {
   reports   SheetReport[]
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  sourceRowIndex Int?     @map("source_row_index")
 
   @@index([sheetId, createdAt])
   @@map("sheet_row")
