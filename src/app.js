@@ -5,6 +5,7 @@ import { prisma } from './config/prisma.js'
 import { authenticate } from './middleware/auth.js'
 import { errorHandler, notFound } from './middleware/errors.js'
 import { authRouter } from './routes/auth.js'
+import { dashboardRouter } from './routes/dashboard.js'
 import { minutesRouter } from './routes/minutes.js'
 import { notificationsRouter } from './routes/notifications.js'
 import { permissionsRouter } from './routes/permissions.js'
@@ -38,6 +39,7 @@ app.use('/api', authenticate)
 app.use('/api/google-sheets-sync', googleSheetsSyncSetupRouter)
 app.use('/api/permissions', permissionsRouter)
 app.use('/api/roles', rolesRouter)
+app.use('/api/dashboard', dashboardRouter)
 app.use('/api/reports', reportsRouter)
 app.use('/api/notifications', notificationsRouter)
 app.use('/api/admin/posts', postsRouter)

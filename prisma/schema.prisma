@@ -27,6 +27,8 @@ model Site {
   shifts    Shift[]
   minutes   Minutes[]
   logo      SiteLogo?
+  anomalies Anomaly[]
+  importRejections ImportRejection[]
 
   @@map("site")
 }
@@ -56,6 +58,11 @@ model User {
   notifications   Notification[]
   shifts          Shift[]
   sheetRows  SheetRow[]
+  anomaliesResponsible  Anomaly[]        @relation("AnomalyResponsible")
+  anomaliesAcknowledged Anomaly[]        @relation("AnomalyAcknowledgedBy")
+  anomaliesClosed       Anomaly[]        @relation("AnomalyClosedBy")
+  anomalyComments       AnomalyComment[]
+  importRejections      ImportRejection[]
   createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt  DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -130,6 +137,8 @@ model Post {
   assignees PostUser[]
   shifts    Shift[]
   sheets    PostSheet[]
+  anomalies Anomaly[]
+  importRejections ImportRejection[]
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -204,6 +213,8 @@ model PostSheet {
   columns   SheetColumn[]
   rows      SheetRow[]
   reports   SheetReport[]
+  anomalies Anomaly[]
+  importRejections ImportRejection[]
   createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -246,6 +257,7 @@ model SheetRow {
   author    User?     @relation(fields: [createdBy], references: [id], onDelete: SetNull)
   files     SheetFile[]
   reports   SheetReport[]
+  anomaly   Anomaly?
   createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
   sourceRowIndex Int?     @map("source_row_index")
@@ -382,4 +394,100 @@ model Minutes {
 
   @@index([siteId])
   @@map("minutes")
+}
+
+enum AnomalySeverity {
+  INFO
+  MINEUR
+  MAJEUR
+  CRITIQUE
+
+  @@map("anomaly_severity")
+}
+
+enum AnomalyStatus {
+  NOUVELLE
+  PRISE_EN_CHARGE
+  RESOLUE
+
+  @@map("anomaly_status")
+}
+
+/// Anomalie suivie par le superviseur. Elle est alimentée par une ligne du cahier d'anomalies
+/// (feuille dont le nom ou une colonne contient « anomalie » / « incident »).
+model Anomaly {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  siteId           String          @map("site_id") @db.Uuid
+  site             Site            @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  postId           String?         @map("post_id") @db.Uuid
+  post             Post?           @relation(fields: [postId], references: [id], onDelete: SetNull)
+  sheetId          String?         @map("sheet_id") @db.Uuid
+  sheet            PostSheet?      @relation(fields: [sheetId], references: [id], onDelete: SetNull)
+  /// Ligne source : une ligne donne au plus une anomalie.
+  rowId            String?         @unique @map("row_id") @db.Uuid
+  row              SheetRow?       @relation(fields: [rowId], references: [id], onDelete: Cascade)
+  description      String          @db.Text
+  nature           String          @default("") @db.VarChar(200)
+  location         String          @default("") @db.VarChar(240)
+  measure          String          @default("") @db.Text
+  severity         AnomalySeverity @default(MINEUR)
+  status           AnomalyStatus   @default(NOUVELLE)
+  responsibleId    String?         @map("responsible_id") @db.Uuid
+  responsible      User?           @relation("AnomalyResponsible", fields: [responsibleId], references: [id], onDelete: SetNull)
+  /// Nom du responsable saisi dans le cahier, quand il ne correspond pas à un compte de l'application.
+  responsibleName  String?         @map("responsible_name") @db.VarChar(255)
+  acknowledgedAt   DateTime?       @map("acknowledged_at") @db.Timestamptz(6)
+  acknowledgedById String?         @map("acknowledged_by_id") @db.Uuid
+  acknowledgedBy   User?           @relation("AnomalyAcknowledgedBy", fields: [acknowledgedById], references: [id], onDelete: SetNull)
+  closedAt         DateTime?       @map("closed_at") @db.Timestamptz(6)
+  closedById       String?         @map("closed_by_id") @db.Uuid
+  closedBy         User?           @relation("AnomalyClosedBy", fields: [closedById], references: [id], onDelete: SetNull)
+  /// Date et heure de l'événement décrites dans la ligne source (à défaut, date d'import de la ligne).
+  occurredAt       DateTime        @map("occurred_at") @db.Timestamptz(6)
+  comments         AnomalyComment[]
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([siteId, status, severity, occurredAt])
+  @@index([postId])
+  @@index([sheetId])
+  @@map("anomaly")
+}
+
+/// Commentaire ajouté au suivi d'une anomalie.
+model AnomalyComment {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  anomalyId String   @map("anomaly_id") @db.Uuid
+  anomaly   Anomaly  @relation(fields: [anomalyId], references: [id], onDelete: Cascade)
+  authorId  String?  @map("author_id") @db.Uuid
+  author    User?    @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  message   String   @db.Text
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([anomalyId, createdAt])
+  @@map("anomaly_comment")
+}
+
+/// Ligne d'un tableur qui n'a pas pu être importée, conservée pour permettre sa correction.
+model ImportRejection {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  siteId          String    @map("site_id") @db.Uuid
+  site            Site      @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  postId          String?   @map("post_id") @db.Uuid
+  post            Post?     @relation(fields: [postId], references: [id], onDelete: SetNull)
+  sheetId         String?   @map("sheet_id") @db.Uuid
+  sheet           PostSheet? @relation(fields: [sheetId], references: [id], onDelete: SetNull)
+  sheetName       String    @map("sheet_name") @db.VarChar(160)
+  sourceSheetName String?   @map("source_sheet_name") @db.VarChar(160)
+  sourceRowIndex  Int?      @map("source_row_index")
+  /// Données d'origine de la ligne, indexées par libellé de colonne.
+  rawData         Json      @default("{}") @map("raw_data")
+  reason          String    @db.Text
+  importedById    String?   @map("imported_by_id") @db.Uuid
+  importedBy      User?     @relation(fields: [importedById], references: [id], onDelete: SetNull)
+  importedAt      DateTime  @default(now()) @map("imported_at") @db.Timestamptz(6)
+
+  @@index([siteId, importedAt])
+  @@index([sheetId])
+  @@map("import_rejection")
 }

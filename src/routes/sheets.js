@@ -1,6 +1,7 @@
 import express, { Router } from 'express'
 import { ALLOWED_FILE_TYPES, MAX_FILE_BYTES, readFileName } from '../config/files.js'
 import { prisma } from '../config/prisma.js'
+import { saveImportRejections } from '../dashboard/rejections.js'
 import { listSpreadsheetTabs, parseSpreadsheetId, readSpreadsheetTab } from '../googleSheets.js'
 import { requirePermission } from '../middleware/auth.js'
 import { HttpError } from '../middleware/errors.js'
@@ -396,6 +397,51 @@ function importCellValue(column, raw) {
   return text
 }
 
+/** Motif lisible du refus d'une cellule, pour le journal des rejets d'import. */
+function importCellError(column, raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  if (text.length > 2000) return `La valeur de « ${column.label} » dépasse 2000 caractères.`
+  if (column.type === 'NUMBER') {
+    const number = Number(text.replace(/\s/g, '').replace(',', '.'))
+    return Number.isFinite(number) ? null : `« ${column.label} » doit être un nombre.`
+  }
+  if (column.type === 'DATE') {
+    const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text)
+    if (iso) return isoDate(Number(iso[1]), Number(iso[2]), Number(iso[3])) ? null : `« ${column.label} » contient une date impossible.`
+    const local = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/.exec(text)
+    if (!local) return `« ${column.label} » doit être une date.`
+    const year = local[3].length === 2 ? 2000 + Number(local[3]) : Number(local[3])
+    return isoDate(year, Number(local[2]), Number(local[1])) ? null : `« ${column.label} » contient une date impossible.`
+  }
+  if (column.type === 'TIME') {
+    const match = /^(\d{1,2})[:h](\d{2})(?::\d{2})?$/.exec(text)
+    if (!match) return `« ${column.label} » doit être une heure.`
+    return Number(match[1]) < 24 && Number(match[2]) < 60 ? null : `« ${column.label} » contient une heure impossible.`
+  }
+  if (column.type === 'SELECT') {
+    return column.options.some((candidate) => normalizeLabel(candidate) === normalizeLabel(text)) ? null : `« ${text} » ne fait pas partie des choix de « ${column.label} ».`
+  }
+  if (column.type === 'CHECKBOX') {
+    return /^(oui|yes|true|vrai|1|x|non|no|false|faux|0)$/.test(normalizeLabel(text)) ? null : `« ${column.label} » doit valoir oui ou non.`
+  }
+  return null
+}
+
+/** Données d'origine d'une ligne refusée, indexées par libellé de colonne. */
+function rejectedRow(rawData) {
+  return Object.fromEntries(Object.entries(rawData).filter(([, value]) => String(value ?? '').trim()).map(([label, value]) => [label, String(value).slice(0, 500)]))
+}
+
+/** Enregistre les rejets sans remettre en cause un import déjà réalisé. */
+async function recordRejections(entries) {
+  try {
+    await saveImportRejections(entries)
+  } catch {
+    // Le journal des rejets est un complément : une panne de celui-ci ne doit pas annuler les lignes importées.
+  }
+}
+
 /** Clé de comparaison d'une ligne : les valeurs des colonnes, dans l'ordre de la feuille. */
 const importRowKey = (values, columns) =>
   columns
@@ -470,26 +516,46 @@ sheetsRouter.post('/:id/import/google-sheets', sheetsGate, async (req, res) => {
     let ignored = dataRows.length - limited.length
     let rejected = 0
     const toCreate = []
+    const rejects = []
 
-    for (const row of limited) {
+    for (let index = 0; index < limited.length; index += 1) {
+      const row = limited[index]
       if (row.every((cell) => !String(cell ?? '').trim())) {
         ignored += 1
         continue
       }
 
       const values = {}
-      let invalid = false
+      const rawData = {}
+      let reason = ''
       for (const column of columns) {
         const position = header.positions.get(column.id)
-        const parsed = importCellValue(column, position === undefined ? '' : row[position])
+        const raw = position === undefined ? '' : row[position]
+        if (String(raw ?? '').trim()) rawData[column.label] = String(raw).trim()
+        const parsed = importCellValue(column, raw)
         if (parsed === null) {
-          invalid = true
+          reason = importCellError(column, raw) ?? `La valeur de « ${column.label} » est invalide.`
           break
         }
         if (parsed) values[column.id] = parsed
       }
-      if (invalid || columns.some((column) => column.required && !values[column.id])) {
+      if (!reason) {
+        const missing = columns.find((column) => column.required && !values[column.id])
+        if (missing) reason = `La colonne obligatoire « ${missing.label} » est vide.`
+      }
+      if (reason) {
         rejected += 1
+        rejects.push({
+          siteId: sheet.post.siteId,
+          postId: sheet.post.id,
+          sheetId: sheet.id,
+          sheetName: sheet.name,
+          sourceSheetName: title,
+          sourceRowIndex: header.index + index + 2,
+          rawData: rejectedRow(rawData),
+          reason,
+          importedById: req.access.id,
+        })
         continue
       }
 
@@ -514,6 +580,7 @@ sheetsRouter.post('/:id/import/google-sheets', sheetsGate, async (req, res) => {
         })),
       })
     }
+    if (rejects.length > 0) await recordRejections(rejects)
 
     const status = dataRows.length === 0 || (imported === 0 && rejected === 0) ? 'empty' : rejected > 0 ? 'partial' : 'success'
     results.push({
@@ -709,26 +776,42 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
     let rejected = 0
     const seen = new Set()
     const toCreate = []
+    const rejects = []
 
-    for (const row of limited) {
+    for (let rowIndex = 0; rowIndex < limited.length; rowIndex += 1) {
+      const row = limited[rowIndex]
       if (row.every((cell) => !String(cell ?? '').trim())) {
         ignored += 1
         continue
       }
 
       const values = {}
-      let invalid = false
+      const rawData = {}
+      let reason = ''
       for (let index = 0; index < createdColumns.length; index += 1) {
         const column = createdColumns[index]
-        const parsed = importCellValue(column, row[index])
+        const raw = row[index]
+        if (String(raw ?? '').trim()) rawData[column.label] = String(raw).trim()
+        const parsed = importCellValue(column, raw)
         if (parsed === null) {
-          invalid = true
+          reason = importCellError(column, raw) ?? `La valeur de « ${column.label} » est invalide.`
           break
         }
         if (parsed) values[column.id] = parsed
       }
-      if (invalid) {
+      if (reason) {
         rejected += 1
+        rejects.push({
+          siteId: post.siteId,
+          postId: post.id,
+          sheetId: sheet.id,
+          sheetName: sheet.name,
+          sourceSheetName: title,
+          sourceRowIndex: headerIndex + rowIndex + 2,
+          rawData: rejectedRow(rawData),
+          reason,
+          importedById: req.access.id,
+        })
         continue
       }
 
@@ -753,6 +836,7 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
         })),
       })
     }
+    if (rejects.length > 0) await recordRejections(rejects)
 
     const status = dataRows.length === 0 || (imported === 0 && rejected === 0) ? 'empty' : rejected > 0 ? 'partial' : 'success'
     results.push({
