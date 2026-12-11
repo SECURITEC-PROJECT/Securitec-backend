@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { Router } from 'express'
+import { requestAlertScanAfterImport } from '../alerts/engine.js'
 import { env } from '../config/env.js'
 import { prisma } from '../config/prisma.js'
 import { HttpError } from '../middleware/errors.js'
@@ -77,6 +78,8 @@ googleSheetsSyncRouter.post('/:sheetId/row', async (req, res) => {
     ? await prisma.sheetRow.update({ where: { id: existing.id }, data })
     : await prisma.sheetRow.create({ data: { sheetId: sheet.id, ...data } })
 
+  // De nouvelles données viennent d'être importées : le moteur d'alertes les analyse sans attendre le scan périodique.
+  requestAlertScanAfterImport()
   res.json({ action: existing ? 'updated' : 'created', rowId: row.id })
 })
 

@@ -29,6 +29,8 @@ model Site {
   logo      SiteLogo?
   anomalies Anomaly[]
   importRejections ImportRejection[]
+  alerts             Alert[]
+  alertSettings      SiteAlertSettings?
 
   @@map("site")
 }
@@ -63,6 +65,9 @@ model User {
   anomaliesClosed       Anomaly[]        @relation("AnomalyClosedBy")
   anomalyComments       AnomalyComment[]
   importRejections      ImportRejection[]
+  alertsAcknowledged    Alert[]          @relation("AlertAcknowledgedBy")
+  alertsResolved        Alert[]          @relation("AlertResolvedBy")
+  alertActions          AlertAction[]
   createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt  DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -139,6 +144,7 @@ model Post {
   sheets    PostSheet[]
   anomalies Anomaly[]
   importRejections ImportRejection[]
+  alerts   Alert[]
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -490,4 +496,188 @@ model ImportRejection {
   @@index([siteId, importedAt])
   @@index([sheetId])
   @@map("import_rejection")
+}
+
+// ------------------------------------------------------------------------------------------ Alertes automatiques
+
+enum AlertRule {
+  POSTE_NON_PRIS
+  RONDE_MANQUEE
+  SILENCE_POSTE
+  INCIDENT_CRITIQUE
+  MOTS_CLES_SENSIBLES
+  FIN_POSTE_ABSENTE
+  REJETS_IMPORT
+
+  @@map("alert_rule")
+}
+
+enum AlertSeverity {
+  INFO
+  MINEUR
+  MAJEUR
+  CRITIQUE
+
+  @@map("alert_severity")
+}
+
+enum AlertStatus {
+  NOUVELLE
+  PRISE_EN_CHARGE
+  RESOLUE
+
+  @@map("alert_status")
+}
+
+enum NotificationChannel {
+  WHATSAPP
+  SMS
+  EMAIL
+  DASHBOARD
+
+  @@map("notification_channel")
+}
+
+enum NotificationDelivery {
+  EN_ATTENTE
+  ENVOYE
+  LIVRE
+  ECHEC
+  SIMULE
+  NON_CONFIGURE
+
+  @@map("notification_delivery")
+}
+
+enum AlertActionType {
+  DETECTION
+  NOTIFICATION
+  ESCALADE
+  PRISE_EN_CHARGE
+  RESOLUTION
+  COMMENTAIRE
+  RELANCE
+
+  @@map("alert_action_type")
+}
+
+/// Anomalie détectée automatiquement par le moteur d'alertes (une entrée par règle et par événement).
+model Alert {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  siteId           String          @map("site_id") @db.Uuid
+  site             Site            @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  postId           String?         @map("post_id") @db.Uuid
+  post             Post?           @relation(fields: [postId], references: [id], onDelete: SetNull)
+  rule             AlertRule
+  severity         AlertSeverity
+  status           AlertStatus     @default(NOUVELLE)
+  title            String          @db.VarChar(250)
+  description      String          @db.Text
+  /// Clé d'idempotence : une même règle sur le même événement ne crée qu'une alerte.
+  fingerprint      String          @unique @db.VarChar(300)
+  /// Ligne de saisie à l'origine de l'alerte (règles 4 et 5), sans clé étrangère pour survivre à sa suppression.
+  sourceRowId      String?         @map("source_row_id") @db.Uuid
+  metadata         Json            @default("{}")
+  detectedAt       DateTime        @default(now()) @map("detected_at") @db.Timestamptz(6)
+  occurredAt       DateTime        @map("occurred_at") @db.Timestamptz(6)
+  escalatedAt      DateTime?       @map("escalated_at") @db.Timestamptz(6)
+  acknowledgedAt   DateTime?       @map("acknowledged_at") @db.Timestamptz(6)
+  acknowledgedById String?         @map("acknowledged_by_id") @db.Uuid
+  acknowledgedBy   User?           @relation("AlertAcknowledgedBy", fields: [acknowledgedById], references: [id], onDelete: SetNull)
+  resolvedAt       DateTime?       @map("resolved_at") @db.Timestamptz(6)
+  resolvedById     String?         @map("resolved_by_id") @db.Uuid
+  resolvedBy       User?           @relation("AlertResolvedBy", fields: [resolvedById], references: [id], onDelete: SetNull)
+  lastNotifiedAt   DateTime?       @map("last_notified_at") @db.Timestamptz(6)
+  actions          AlertAction[]
+  notifications    NotificationLog[]
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([siteId, status, severity, detectedAt])
+  @@index([postId, rule, detectedAt])
+  @@map("alert")
+}
+
+/// Historique des actions effectuées sur une alerte (détection, notification, escalade, prise en charge, commentaire).
+model AlertAction {
+  id        String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  alertId   String          @map("alert_id") @db.Uuid
+  alert     Alert           @relation(fields: [alertId], references: [id], onDelete: Cascade)
+  type      AlertActionType
+  message   String          @db.Text
+  actorId   String?         @map("actor_id") @db.Uuid
+  actor     User?           @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  createdAt DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([alertId, createdAt])
+  @@map("alert_action")
+}
+
+/// Journal de chaque message envoyé (ou simulé) pour une alerte, tous canaux confondus.
+model NotificationLog {
+  id               String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  alertId          String?             @map("alert_id") @db.Uuid
+  alert            Alert?              @relation(fields: [alertId], references: [id], onDelete: Cascade)
+  rule             AlertRule?
+  channel          NotificationChannel
+  /// SUPERVISEUR, RESPONSABLE_SECURITE, DEVELOPPEMENT ou RECAPITULATIF.
+  recipientKind    String              @map("recipient_kind") @db.VarChar(40)
+  recipientName    String              @map("recipient_name") @db.VarChar(255)
+  recipientAddress String              @map("recipient_address") @db.VarChar(255)
+  status           NotificationDelivery @default(EN_ATTENTE)
+  simulated        Boolean             @default(false)
+  providerRef      String?             @map("provider_ref") @db.VarChar(255)
+  error            String?             @db.Text
+  payload          String              @db.Text
+  /// Clé d'idempotence (ex. récapitulatif quotidien).
+  dedupeKey        String?             @unique @map("dedupe_key") @db.VarChar(160)
+  sentAt           DateTime?           @map("sent_at") @db.Timestamptz(6)
+  deliveredAt      DateTime?           @map("delivered_at") @db.Timestamptz(6)
+  acknowledgedAt   DateTime?           @map("acknowledged_at") @db.Timestamptz(6)
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([alertId, channel, createdAt])
+  @@index([status, channel, createdAt])
+  @@map("notification_log")
+}
+
+/// Réglages globaux du moteur d'alertes (une seule ligne, id = « default »).
+model AlertSettings {
+  id                       String   @id @default("default") @db.VarChar(40)
+  simulationMode           Boolean  @default(true) @map("simulation_mode")
+  rulesEnabled             Json     @default("{}") @map("rules_enabled")
+  thresholds               Json     @default("{}")
+  channels                 Json     @default("{}")
+  dailyEmailEnabled        Boolean  @default(true) @map("daily_email_enabled")
+  dailyEmailHour           Int      @default(7) @map("daily_email_hour")
+  nightStartHour           Int      @default(22) @map("night_start_hour")
+  nightEndHour             Int      @default(6) @map("night_end_hour")
+  whatsappFallbackMinutes  Int      @default(2) @map("whatsapp_fallback_minutes")
+  antiSpamMinutes          Int      @default(30) @map("anti_spam_minutes")
+  escalationMinutes        Int      @default(15) @map("escalation_minutes")
+  updatedById              String?  @map("updated_by_id") @db.Uuid
+  updatedAt                DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("alert_settings")
+}
+
+/// Réglages propres à un site : seuils, règles, destinataires et canaux qui remplacent les valeurs globales.
+model SiteAlertSettings {
+  siteId             String   @id @map("site_id") @db.Uuid
+  site               Site     @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  /// null = hériter du réglage global.
+  simulationMode     Boolean? @map("simulation_mode")
+  enabledRules       Json     @default("{}") @map("enabled_rules")
+  thresholds         Json     @default("{}")
+  channels           Json     @default("{}")
+  /// Comptes superviseurs (profil 2) ; vide = tous les chefs de poste du site.
+  supervisorIds      Json     @default("[]") @map("supervisor_ids")
+  /// Comptes responsables SECURITEC (profil 3) ; vide = tous les responsables du site.
+  securityManagerIds Json     @default("[]") @map("security_manager_ids")
+  /// Heures des rondes attendues (ex. ["08:00", "20:00"]).
+  roundTimes         Json     @default("[]") @map("round_times")
+  updatedById        String?  @map("updated_by_id") @db.Uuid
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("site_alert_settings")
 }

@@ -40,6 +40,12 @@ export const PERMISSION_GROUPS = [
     // Planning de toute l'agence (tous les sites) : qui est en poste, où et quand.
     modules: [mod("planning", "Planning du personnel (tous les sites)")],
   },
+  {
+    key: "alertes",
+    label: "Alertes et surveillance",
+    // Alertes automatiques : consultation, prise en charge et paramétrage des règles.
+    modules: [mod("alerts", "Alertes automatiques (détection, suivi, réglages)", ["view", "update", "configure"])],
+  },
 ];
 
 export const ALL_PERMISSIONS = PERMISSION_GROUPS.flatMap((group) =>
@@ -68,9 +74,9 @@ const grant = (modules, actions) =>
  */
 export const DEFAULT_PERMISSIONS_BY_PROFILE = {
   1: ALL_PERMISSIONS,
-  2: [...grant(["sheets"], ["view", "create", "update", "report"]), ...grant(["minutes"], CRUD)],
-  3: [...grant(["sheets"], CRUD), ...grant(["minutes"], CRUD)],
-  4: grant(["planning"], CRUD),
+  2: [...grant(["sheets"], ["view", "create", "update", "report"]), ...grant(["minutes"], CRUD), ...grant(["alerts"], ["view", "update"])],
+  3: [...grant(["sheets"], CRUD), ...grant(["minutes"], CRUD), ...grant(["alerts"], ["view", "update"])],
+  4: [...grant(["planning"], CRUD), ...grant(["alerts"], ["view"])],
   5: grant(["sheets"], ["view", "create", "report"]),
 };
 
