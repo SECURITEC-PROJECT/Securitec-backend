@@ -1,6 +1,8 @@
 import express, { Router } from 'express'
 import { ALLOWED_FILE_TYPES, MAX_FILE_BYTES, readFileName } from '../config/files.js'
 import { prisma } from '../config/prisma.js'
+import { saveImportRejections } from '../dashboard/rejections.js'
+import { listSpreadsheetTabs, parseSpreadsheetId, readSpreadsheetTab } from '../googleSheets.js'
 import { requirePermission } from '../middleware/auth.js'
 import { HttpError } from '../middleware/errors.js'
 
@@ -148,6 +150,13 @@ sheetsRouter.get('/', sheetsGate, async (req, res) => {
   res.json({ sheets: sheets.filter((sheet) => canSeeStructure(req.access, sheet)).map(sheetDto) })
 })
 
+/** Onglets du Google Sheets collé dans le formulaire d'importation (avant de lancer l'import). */
+sheetsRouter.get('/google-sheets/tabs', sheetsGate, async (req, res) => {
+  const spreadsheetId = parseSpreadsheetId(req.query.url)
+  const tabs = await listSpreadsheetTabs(spreadsheetId)
+  res.json({ spreadsheetId, tabs })
+})
+
 sheetsRouter.get('/:id', sheetsGate, async (req, res) => {
   res.json({ sheet: sheetDto(await findSheet(req.access, req.params.id, 'structure')) })
 })
@@ -207,7 +216,16 @@ sheetsRouter.delete('/:id', design, async (req, res) => {
 
 // ----------------------------------------------------------------------------------------------- Lignes
 
-const rowDto = (row, fileCounts = {}) => ({ id: row.id, values: row.values, createdAt: row.createdAt, author: row.author?.name ?? null, fileCounts })
+const rowDto = (row, fileCounts = {}) => ({
+  id: row.id,
+  values: row.values,
+  createdAt: row.createdAt,
+  author: row.author?.name ?? null,
+  fileCounts,
+  /** Onglet Google Sheets d'origine, quand la ligne a été importée. */
+  sourceSheetName: row.sourceSheetName ?? null,
+  sourceSheetGid: row.sourceSheetGid ?? null,
+})
 const rowInclude = { author: { select: { name: true } } }
 
 /** Contrôle et normalise les valeurs saisies d'après les colonnes de la feuille. */
@@ -295,6 +313,293 @@ sheetsRouter.delete('/:id/rows/:rowId', sheetsGate, async (req, res) => {
   res.json({ id: row.id, deleted: true })
 })
 
+// ------------------------------------------------------------------ Import Google Sheets
+
+const MAX_IMPORT_ROWS = 5000
+const MAX_IMPORT_TABS = 30
+
+/** Compare les en-têtes sans tenir compte de la casse, des accents ni des espaces superflus. */
+const normalizeLabel = (value) =>
+  String(value ?? '')
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+
+/**
+ * Repère la ligne d'en-tête de l'onglet : celle qui reconnaît le plus de colonnes de la feuille.
+ * Elle est cherchée dans les 15 premières lignes (titres et légendes au-dessus du tableau).
+ */
+function findImportHeader(rows, columns) {
+  const byLabel = new Map(columns.map((column) => [normalizeLabel(column.label), column]))
+  let best = { index: -1, score: 0 }
+  for (let index = 0; index < Math.min(rows.length, 15); index += 1) {
+    const labels = new Set(rows[index].map(normalizeLabel))
+    const score = columns.filter((column) => labels.has(normalizeLabel(column.label))).length
+    if (score > best.score) best = { index, score }
+  }
+  if (best.index < 0) return null
+
+  const positions = new Map()
+  rows[best.index].forEach((cell, index) => {
+    const column = byLabel.get(normalizeLabel(cell))
+    if (column && !positions.has(column.id)) positions.set(column.id, index)
+  })
+  return {
+    index: best.index,
+    positions,
+    matched: columns.filter((column) => positions.has(column.id)).map((column) => column.label),
+    missing: columns.filter((column) => !positions.has(column.id)).map((column) => column.label),
+  }
+}
+
+const isoDate = (year, month, day) => {
+  const date = new Date(Date.UTC(year, month - 1, day))
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+/** Convertit une cellule Google Sheets vers le format attendu par la colonne ; renvoie null si elle est invalide. */
+function importCellValue(column, raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
+  if (text.length > 2000) return null
+
+  if (column.type === 'NUMBER') {
+    const number = Number(text.replace(/\s/g, '').replace(',', '.'))
+    return Number.isFinite(number) ? String(number) : null
+  }
+  if (column.type === 'DATE') {
+    const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text)
+    if (iso) return isoDate(Number(iso[1]), Number(iso[2]), Number(iso[3]))
+    const local = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/.exec(text)
+    if (!local) return null
+    const year = local[3].length === 2 ? 2000 + Number(local[3]) : Number(local[3])
+    return isoDate(year, Number(local[2]), Number(local[1]))
+  }
+  if (column.type === 'TIME') {
+    const match = /^(\d{1,2})[:h](\d{2})(?::\d{2})?$/.exec(text)
+    if (!match) return null
+    const hours = Number(match[1])
+    const minutes = Number(match[2])
+    return hours < 24 && minutes < 60 ? `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}` : null
+  }
+  if (column.type === 'SELECT') {
+    const option = column.options.find((candidate) => normalizeLabel(candidate) === normalizeLabel(text))
+    return option ?? null
+  }
+  if (column.type === 'CHECKBOX') {
+    if (/^(oui|yes|true|vrai|1|x)$/.test(normalizeLabel(text))) return 'Oui'
+    if (/^(non|no|false|faux|0)$/.test(normalizeLabel(text))) return 'Non'
+    return null
+  }
+  return text
+}
+
+/** Motif lisible du refus d'une cellule, pour le journal des rejets d'import. */
+function importCellError(column, raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  if (text.length > 2000) return `La valeur de « ${column.label} » dépasse 2000 caractères.`
+  if (column.type === 'NUMBER') {
+    const number = Number(text.replace(/\s/g, '').replace(',', '.'))
+    return Number.isFinite(number) ? null : `« ${column.label} » doit être un nombre.`
+  }
+  if (column.type === 'DATE') {
+    const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text)
+    if (iso) return isoDate(Number(iso[1]), Number(iso[2]), Number(iso[3])) ? null : `« ${column.label} » contient une date impossible.`
+    const local = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/.exec(text)
+    if (!local) return `« ${column.label} » doit être une date.`
+    const year = local[3].length === 2 ? 2000 + Number(local[3]) : Number(local[3])
+    return isoDate(year, Number(local[2]), Number(local[1])) ? null : `« ${column.label} » contient une date impossible.`
+  }
+  if (column.type === 'TIME') {
+    const match = /^(\d{1,2})[:h](\d{2})(?::\d{2})?$/.exec(text)
+    if (!match) return `« ${column.label} » doit être une heure.`
+    return Number(match[1]) < 24 && Number(match[2]) < 60 ? null : `« ${column.label} » contient une heure impossible.`
+  }
+  if (column.type === 'SELECT') {
+    return column.options.some((candidate) => normalizeLabel(candidate) === normalizeLabel(text)) ? null : `« ${text} » ne fait pas partie des choix de « ${column.label} ».`
+  }
+  if (column.type === 'CHECKBOX') {
+    return /^(oui|yes|true|vrai|1|x|non|no|false|faux|0)$/.test(normalizeLabel(text)) ? null : `« ${column.label} » doit valoir oui ou non.`
+  }
+  return null
+}
+
+/** Données d'origine d'une ligne refusée, indexées par libellé de colonne. */
+function rejectedRow(rawData) {
+  return Object.fromEntries(Object.entries(rawData).filter(([, value]) => String(value ?? '').trim()).map(([label, value]) => [label, String(value).slice(0, 500)]))
+}
+
+/** Enregistre les rejets sans remettre en cause un import déjà réalisé. */
+async function recordRejections(entries) {
+  try {
+    await saveImportRejections(entries)
+  } catch {
+    // Le journal des rejets est un complément : une panne de celui-ci ne doit pas annuler les lignes importées.
+  }
+}
+
+/** Clé de comparaison d'une ligne : les valeurs des colonnes, dans l'ordre de la feuille. */
+const importRowKey = (values, columns) =>
+  columns
+    .map((column) => String(values[column.id] ?? '').trim().toLowerCase())
+    .join('\u0001')
+
+/**
+ * Importe les onglets sélectionnés d'un Google Sheets dans la feuille existante.
+ * Chaque onglet est lu séparément ; les lignes en double (entre onglets ou avec l'existant) sont ignorées.
+ * La réponse détaille, pour chaque onglet, lignes importées, ignorées et rejetées.
+ */
+sheetsRouter.post('/:id/import/google-sheets', sheetsGate, async (req, res) => {
+  const sheet = await findSheet(req.access, req.params.id)
+  assertSheetAllows(req.access, sheet, 'create')
+
+  const spreadsheetId = parseSpreadsheetId(req.body?.url)
+  const selection = Array.isArray(req.body?.tabs) ? req.body.tabs : []
+  if (selection.length === 0) throw new HttpError(400, 'Sélectionnez au moins une feuille à importer.')
+  if (selection.length > MAX_IMPORT_TABS) throw new HttpError(400, `Sélectionnez ${MAX_IMPORT_TABS} feuilles au maximum.`)
+
+  // La sélection est confrontée à la liste réelle des onglets : seuls ceux du document sont lus.
+  const available = await listSpreadsheetTabs(spreadsheetId)
+  const byTitle = new Map(available.map((tab) => [tab.title, tab]))
+  const requested = selection
+    .map((tab) => (typeof tab?.title === 'string' ? tab.title : ''))
+    .filter((title, index, titles) => title && titles.indexOf(title) === index)
+
+  const columns = sheet.columns.filter((column) => column.type !== 'ACTION')
+  const existing = await prisma.sheetRow.findMany({ where: { sheetId: sheet.id }, select: { values: true, sourceSheetName: true } })
+  const seen = new Set(existing.map((row) => importRowKey(row.values ?? {}, columns)))
+  const alreadyImportedNames = new Set(existing.map((row) => normalizeLabel(row.sourceSheetName)).filter(Boolean))
+
+  const results = []
+  for (const title of requested) {
+    const tab = byTitle.get(title)
+    if (!tab) {
+      results.push({ title, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: "Cet onglet n'existe plus dans le document." })
+      continue
+    }
+
+    if (alreadyImportedNames.has(normalizeLabel(title))) {
+      results.push({ title, gid: tab.gid, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: 'Cet onglet a déjà été importé.' })
+      continue
+    }
+
+    let rows
+    try {
+      rows = await readSpreadsheetTab(spreadsheetId, tab)
+    } catch (error) {
+      results.push({ title, gid: tab.gid, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: error instanceof Error ? error.message : 'Lecture impossible.' })
+      continue
+    }
+
+    const header = findImportHeader(rows, columns)
+    if (!header) {
+      results.push({
+        title,
+        gid: tab.gid,
+        status: 'error',
+        imported: 0,
+        ignored: 0,
+        rejected: 0,
+        total: 0,
+        message: 'Aucune colonne ne correspond à celles de la feuille de saisie.',
+      })
+      continue
+    }
+
+    const dataRows = rows.slice(header.index + 1)
+    const limited = dataRows.slice(0, MAX_IMPORT_ROWS)
+    let imported = 0
+    let ignored = dataRows.length - limited.length
+    let rejected = 0
+    const toCreate = []
+    const rejects = []
+
+    for (let index = 0; index < limited.length; index += 1) {
+      const row = limited[index]
+      if (row.every((cell) => !String(cell ?? '').trim())) {
+        ignored += 1
+        continue
+      }
+
+      const values = {}
+      const rawData = {}
+      let reason = ''
+      for (const column of columns) {
+        const position = header.positions.get(column.id)
+        const raw = position === undefined ? '' : row[position]
+        if (String(raw ?? '').trim()) rawData[column.label] = String(raw).trim()
+        const parsed = importCellValue(column, raw)
+        if (parsed === null) {
+          reason = importCellError(column, raw) ?? `La valeur de « ${column.label} » est invalide.`
+          break
+        }
+        if (parsed) values[column.id] = parsed
+      }
+      if (!reason) {
+        const missing = columns.find((column) => column.required && !values[column.id])
+        if (missing) reason = `La colonne obligatoire « ${missing.label} » est vide.`
+      }
+      if (reason) {
+        rejected += 1
+        rejects.push({
+          siteId: sheet.post.siteId,
+          postId: sheet.post.id,
+          sheetId: sheet.id,
+          sheetName: sheet.name,
+          sourceSheetName: title,
+          sourceRowIndex: header.index + index + 2,
+          rawData: rejectedRow(rawData),
+          reason,
+          importedById: req.access.id,
+        })
+        continue
+      }
+
+      const key = importRowKey(values, columns)
+      if (!key.replace(/\u0001/g, '').trim() || seen.has(key)) {
+        ignored += 1
+        continue
+      }
+      seen.add(key)
+      toCreate.push(values)
+      imported += 1
+    }
+
+    if (toCreate.length > 0) {
+      await prisma.sheetRow.createMany({
+        data: toCreate.map((values) => ({
+          sheetId: sheet.id,
+          values,
+          createdBy: req.access.id,
+          sourceSheetName: title.slice(0, 160),
+          sourceSheetGid: tab.gid === undefined || tab.gid === null ? null : String(tab.gid).slice(0, 40),
+        })),
+      })
+    }
+    if (rejects.length > 0) await recordRejections(rejects)
+
+    const status = dataRows.length === 0 || (imported === 0 && rejected === 0) ? 'empty' : rejected > 0 ? 'partial' : 'success'
+    results.push({
+      title,
+      sheetId: sheet.id,
+      gid: tab.gid,
+      status,
+      imported,
+      ignored,
+      rejected,
+      total: dataRows.length,
+      matchedColumns: header.matched,
+      missingColumns: header.missing,
+    })
+  }
+
+  res.json({ spreadsheetId, sheetId: sheet.id, results })
+})
+
 // -------------------------------------------------------------------- Fichiers joints (colonne Action)
 
 const fileSummary = { id: true, name: true, extension: true, size: true, createdAt: true }
@@ -364,4 +669,188 @@ sheetsRouter.delete('/:id/rows/:rowId/files/:fileId', editRows, async (req, res)
   const file = await findFile(req, 'update')
   await prisma.sheetFile.delete({ where: { id: file.id } })
   res.json({ id: file.id, deleted: true })
+})
+
+/**
+ * Crée automatiquement une feuille SECURITEC pour chaque onglet Google sans feuille correspondante,
+ * dans le premier poste actif du site. Les en-têtes deviennent les colonnes.
+ */
+sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) => {
+  const postId = typeof req.body?.postId === 'string' ? req.body.postId : ''
+  if (!UUID.test(postId)) throw new HttpError(400, 'Choisissez le poste de garde.')
+
+  const post = await prisma.post.findFirst({ where: { id: postId, active: true } })
+  if (!post) throw new HttpError(404, 'Poste introuvable ou désactivé.')
+  assertSiteScope(req.access, post.siteId)
+
+  const spreadsheetId = parseSpreadsheetId(req.body?.url)
+  const selection = Array.isArray(req.body?.tabs) ? req.body.tabs : []
+  if (selection.length === 0) throw new HttpError(400, 'Sélectionnez au moins une feuille à importer.')
+  if (selection.length > MAX_IMPORT_TABS) throw new HttpError(400, `Sélectionnez ${MAX_IMPORT_TABS} feuilles au maximum.`)
+
+  const available = await listSpreadsheetTabs(spreadsheetId)
+  const byTitle = new Map(available.map((tab) => [tab.title, tab]))
+  const requested = selection
+    .map((tab) => (typeof tab?.title === 'string' ? tab.title : ''))
+    .filter((title, index, titles) => title && titles.indexOf(title) === index)
+
+  const results = []
+  for (const title of requested) {
+    const tab = byTitle.get(title)
+    if (!tab) {
+      results.push({ title, gid: undefined, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: "Cet onglet n'existe plus dans le document." })
+      continue
+    }
+
+    const existingSheet = await prisma.postSheet.findFirst({
+      where: { postId: post.id, name: { equals: title, mode: 'insensitive' }, active: true },
+      select: { id: true },
+    })
+    if (existingSheet) {
+      results.push({ title, gid: tab.gid, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: 'Une feuille portant ce nom existe déjà.' })
+      continue
+    }
+
+    let rows
+    try {
+      rows = await readSpreadsheetTab(spreadsheetId, tab)
+    } catch (error) {
+      results.push({ title, gid: tab.gid, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: error instanceof Error ? error.message : 'Lecture impossible.' })
+      continue
+    }
+
+    let headerIndex = -1
+    let headerRow = []
+    let bestCount = 0
+    for (let index = 0; index < Math.min(rows.length, 15); index += 1) {
+      const count = rows[index].filter((cell) => String(cell ?? '').trim()).length
+      if (count > bestCount) {
+        bestCount = count
+        headerIndex = index
+        headerRow = rows[index]
+      }
+    }
+
+    const labels = []
+    const usedLabels = new Set()
+    for (let index = 0; index < Math.min(headerRow.length, MAX_COLUMNS); index += 1) {
+      let label = cleanText(headerRow[index], 120) || `Colonne ${index + 1}`
+      const base = label
+      let suffix = 2
+      while (usedLabels.has(normalizeLabel(label))) label = `${base} ${suffix++}`
+      usedLabels.add(normalizeLabel(label))
+      labels.push({ label, position: labels.length })
+    }
+
+    if (headerIndex < 0 || labels.length === 0) {
+      results.push({ title, gid: tab.gid, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: 'Aucune ligne d’en-tête trouvée dans cet onglet.' })
+      continue
+    }
+
+    const dataRows = rows.slice(headerIndex + 1)
+    const limited = dataRows.slice(0, MAX_IMPORT_ROWS)
+
+    const inferred = labels.map((column, position) => {
+      const values = limited.map((row) => String(row[position] ?? '').trim()).filter(Boolean)
+      let type = 'TEXT'
+      if (values.length > 0) {
+        if (values.every((value) => /^(oui|yes|true|vrai|1|x|non|no|false|faux|0)$/.test(normalizeLabel(value)))) type = 'CHECKBOX'
+        else if (values.every((value) => /^\d{4}-\d{2}-\d{2}$/.test(value) || /^\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}$/.test(value))) type = 'DATE'
+        else if (values.every((value) => /^\d{1,2}[:h]\d{2}(?::\d{2})?$/.test(value))) type = 'TIME'
+        else if (values.every((value) => Number.isFinite(Number(value.replace(/\s/g, '').replace(',', '.'))))) type = 'NUMBER'
+      }
+      return { label: column.label, type, required: false, options: type === 'CHECKBOX' ? ['Oui', 'Non'] : [], position: column.position, action: null, allowUpload: true, allowPhoto: false }
+    })
+
+    const last = await prisma.postSheet.aggregate({ where: { postId: post.id }, _max: { position: true } })
+    const sheet = await prisma.postSheet.create({
+      data: { postId: post.id, name: title.slice(0, 160), position: (last._max.position ?? -1) + 1 },
+    })
+
+    const createdColumns = await prisma.$transaction(inferred.map((column) => prisma.sheetColumn.create({
+      data: { sheetId: sheet.id, ...column },
+    })))
+
+    let imported = 0
+    let ignored = dataRows.length - limited.length
+    let rejected = 0
+    const seen = new Set()
+    const toCreate = []
+    const rejects = []
+
+    for (let rowIndex = 0; rowIndex < limited.length; rowIndex += 1) {
+      const row = limited[rowIndex]
+      if (row.every((cell) => !String(cell ?? '').trim())) {
+        ignored += 1
+        continue
+      }
+
+      const values = {}
+      const rawData = {}
+      let reason = ''
+      for (let index = 0; index < createdColumns.length; index += 1) {
+        const column = createdColumns[index]
+        const raw = row[index]
+        if (String(raw ?? '').trim()) rawData[column.label] = String(raw).trim()
+        const parsed = importCellValue(column, raw)
+        if (parsed === null) {
+          reason = importCellError(column, raw) ?? `La valeur de « ${column.label} » est invalide.`
+          break
+        }
+        if (parsed) values[column.id] = parsed
+      }
+      if (reason) {
+        rejected += 1
+        rejects.push({
+          siteId: post.siteId,
+          postId: post.id,
+          sheetId: sheet.id,
+          sheetName: sheet.name,
+          sourceSheetName: title,
+          sourceRowIndex: headerIndex + rowIndex + 2,
+          rawData: rejectedRow(rawData),
+          reason,
+          importedById: req.access.id,
+        })
+        continue
+      }
+
+      const key = importRowKey(values, createdColumns)
+      if (!key.replace(/\u0001/g, '').trim() || seen.has(key)) {
+        ignored += 1
+        continue
+      }
+      seen.add(key)
+      toCreate.push(values)
+      imported += 1
+    }
+
+    if (toCreate.length > 0) {
+      await prisma.sheetRow.createMany({
+        data: toCreate.map((values) => ({
+          sheetId: sheet.id,
+          values,
+          createdBy: req.access.id,
+          sourceSheetName: title.slice(0, 160),
+          sourceSheetGid: tab.gid === undefined || tab.gid === null ? null : String(tab.gid).slice(0, 40),
+        })),
+      })
+    }
+    if (rejects.length > 0) await recordRejections(rejects)
+
+    const status = dataRows.length === 0 || (imported === 0 && rejected === 0) ? 'empty' : rejected > 0 ? 'partial' : 'success'
+    results.push({
+      title,
+      gid: tab.gid,
+      status,
+      imported,
+      ignored,
+      rejected,
+      total: dataRows.length,
+      matchedColumns: inferred.map((column) => column.label),
+      missingColumns: [],
+    })
+  }
+
+  res.status(201).json({ results, postId: post.id, postName: post.name })
 })
