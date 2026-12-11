@@ -4,6 +4,7 @@ import { env } from './config/env.js'
 import { prisma } from './config/prisma.js'
 import { authenticate } from './middleware/auth.js'
 import { errorHandler, notFound } from './middleware/errors.js'
+import { alertWebhookRouter, alertsRouter } from './routes/alerts.js'
 import { authRouter } from './routes/auth.js'
 import { dashboardRouter } from './routes/dashboard.js'
 import { minutesRouter } from './routes/minutes.js'
@@ -21,7 +22,13 @@ import { googleSheetsSyncRouter, googleSheetsSyncSetupRouter } from './routes/go
 export const app = express()
 
 app.use(cors({ origin: env.corsOrigins }))
-app.use(express.json({ limit: '12mb' }))
+app.use(express.json({
+  limit: '12mb',
+  verify: (req, _res, buffer) => {
+    // Meta signe le corps brut des notifications de statut WhatsApp.
+    req.rawBody = buffer
+  },
+}))
 
 app.get('/api/health', async (_req, res) => {
   try {
@@ -34,12 +41,15 @@ app.get('/api/health', async (_req, res) => {
 
 // Public : la connexion. Tout le reste exige une session ; chaque route déclare ensuite la permission requise.
 app.use('/api/auth', authRouter)
+// Webhook public (jeton propre) : accusé de livraison WhatsApp.
+app.use('/api/alerts/webhooks', alertWebhookRouter)
 app.use('/api/google-sheets-sync', googleSheetsSyncRouter)
 app.use('/api', authenticate)
 app.use('/api/google-sheets-sync', googleSheetsSyncSetupRouter)
 app.use('/api/permissions', permissionsRouter)
 app.use('/api/roles', rolesRouter)
 app.use('/api/dashboard', dashboardRouter)
+app.use('/api/alerts', alertsRouter)
 app.use('/api/reports', reportsRouter)
 app.use('/api/notifications', notificationsRouter)
 app.use('/api/admin/posts', postsRouter)

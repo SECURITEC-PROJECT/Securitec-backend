@@ -1,4 +1,5 @@
 import express, { Router } from 'express'
+import { requestAlertScanAfterImport } from '../alerts/engine.js'
 import { ALLOWED_FILE_TYPES, MAX_FILE_BYTES, readFileName } from '../config/files.js'
 import { prisma } from '../config/prisma.js'
 import { saveImportRejections } from '../dashboard/rejections.js'
@@ -581,6 +582,7 @@ sheetsRouter.post('/:id/import/google-sheets', sheetsGate, async (req, res) => {
       })
     }
     if (rejects.length > 0) await recordRejections(rejects)
+    if (imported > 0 || rejected > 0) requestAlertScanAfterImport()
 
     const status = dataRows.length === 0 || (imported === 0 && rejected === 0) ? 'empty' : rejected > 0 ? 'partial' : 'success'
     results.push({
@@ -837,6 +839,7 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
       })
     }
     if (rejects.length > 0) await recordRejections(rejects)
+    if (imported > 0 || rejected > 0) requestAlertScanAfterImport()
 
     const status = dataRows.length === 0 || (imported === 0 && rejected === 0) ? 'empty' : rejected > 0 ? 'partial' : 'success'
     results.push({
