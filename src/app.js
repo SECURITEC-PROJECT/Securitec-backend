@@ -21,7 +21,18 @@ import { googleSheetsSyncRouter, googleSheetsSyncSetupRouter } from './routes/go
 
 export const app = express()
 
-app.use(cors({ origin: env.corsOrigins }))
+const isLocalDevelopmentOrigin = (origin) => {
+  try {
+    const url = new URL(origin)
+    return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+app.use(cors({
+  origin: (origin, callback) => callback(null, !origin || env.corsOrigins.includes(origin) || isLocalDevelopmentOrigin(origin)),
+}))
 app.use(express.json({
   limit: '12mb',
   verify: (req, _res, buffer) => {

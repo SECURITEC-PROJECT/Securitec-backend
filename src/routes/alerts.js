@@ -414,7 +414,7 @@ alertsRouter.get('/settings', view, async (req, res) => {
     configured: {
       whatsapp: Boolean(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID),
       sms: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM),
-      email: Boolean(process.env.RESEND_API_KEY),
+      email: Boolean(env.smtpHost && env.smtpUser && env.smtpPassword),
     },
   })
 })

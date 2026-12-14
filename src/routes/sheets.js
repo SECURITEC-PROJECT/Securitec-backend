@@ -187,23 +187,32 @@ sheetsRouter.put('/:id', design, async (req, res) => {
   const existingIds = new Set(current.columns.map((column) => column.id))
   const keptIds = columns.filter((column) => column.id && existingIds.has(column.id)).map((column) => column.id)
 
+  const updatedColumns = columns.filter((column) => column.id && existingIds.has(column.id))
+  const newColumns = columns.filter((column) => !column.id || !existingIds.has(column.id))
+
   await prisma
-    .$transaction([
-      prisma.postSheet.update({
+    .$transaction(async (tx) => {
+      await tx.postSheet.update({
         where: { id: current.id },
         data: {
           name,
           // Droits de la feuille : une valeur absente laisse le réglage actuel.
           ...Object.fromEntries(['allowCreate', 'allowUpdate', 'allowDelete'].filter((key) => typeof req.body?.[key] === 'boolean').map((key) => [key, req.body[key]])),
         },
-      }),
-      prisma.sheetColumn.deleteMany({ where: { sheetId: current.id, id: { notIn: keptIds } } }),
-      ...columns.map((column) =>
-        column.id && existingIds.has(column.id)
-          ? prisma.sheetColumn.update({ where: { id: column.id }, data: { label: column.label, type: column.type, action: column.action, allowUpload: column.allowUpload, allowPhoto: column.allowPhoto, required: column.required, options: column.options, position: column.position } })
-          : prisma.sheetColumn.create({ data: { sheetId: current.id, label: column.label, type: column.type, action: column.action, allowUpload: column.allowUpload, allowPhoto: column.allowPhoto, required: column.required, options: column.options, position: column.position } }),
-      ),
-    ])
+      })
+      await tx.sheetColumn.deleteMany({ where: { sheetId: current.id, id: { notIn: keptIds } } })
+      for (const column of updatedColumns) {
+        await tx.sheetColumn.update({
+          where: { id: column.id },
+          data: { label: column.label, type: column.type, action: column.action, allowUpload: column.allowUpload, allowPhoto: column.allowPhoto, required: column.required, options: column.options, position: column.position },
+        })
+      }
+      if (newColumns.length > 0) {
+        await tx.sheetColumn.createMany({
+          data: newColumns.map((column) => ({ sheetId: current.id, label: column.label, type: column.type, action: column.action, allowUpload: column.allowUpload, allowPhoto: column.allowPhoto, required: column.required, options: column.options, position: column.position })),
+        })
+      }
+    }, { maxWait: 10000, timeout: 30000 })
     .catch(duplicateName)
   res.json({ sheet: sheetDto(await findSheet(req.access, current.id, 'structure')) })
 })
@@ -765,13 +774,15 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
     })
 
     const last = await prisma.postSheet.aggregate({ where: { postId: post.id }, _max: { position: true } })
-    const sheet = await prisma.postSheet.create({
-      data: { postId: post.id, name: title.slice(0, 160), position: (last._max.position ?? -1) + 1 },
-    })
-
-    const createdColumns = await prisma.$transaction(inferred.map((column) => prisma.sheetColumn.create({
-      data: { sheetId: sheet.id, ...column },
-    })))
+    const { sheet, createdColumns } = await prisma.$transaction(async (tx) => {
+      const sheet = await tx.postSheet.create({
+        data: { postId: post.id, name: title.slice(0, 160), position: (last._max.position ?? -1) + 1 },
+      })
+      const createdColumns = await tx.sheetColumn.createManyAndReturn({
+        data: inferred.map((column) => ({ sheetId: sheet.id, ...column })),
+      })
+      return { sheet, createdColumns: createdColumns.sort((left, right) => left.position - right.position) }
+    }, { maxWait: 10000, timeout: 30000 })
 
     let imported = 0
     let ignored = dataRows.length - limited.length

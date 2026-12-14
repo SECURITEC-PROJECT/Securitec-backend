@@ -1,20 +1,31 @@
+import nodemailer from 'nodemailer'
 import { env } from '../config/env.js'
 import { prisma } from '../config/prisma.js'
 import { CHANNELS, DELIVERY_STATUSES, RULE_BY_KEY, SEVERITIES, loadEffectiveSettings, loadGlobalSettings } from './config.js'
 
 /**
- * Envoi des alertes : Dashboard, WhatsApp Business Cloud (principal), SMS Twilio (secours) et Resend (e-mail).
+ * Envoi des alertes : Dashboard, WhatsApp Business Cloud (principal), SMS Twilio (secours) et SMTP (e-mail).
  * En mode simulation, rien n'est transmis à l'extérieur : chaque intention d'envoi est journalisée « SIMULE ».
  * Chaque message est tracé dans NotificationLog (canal, destinataire, statut, horodatage).
  */
 
 const LINK_PATH = (alert) => `${env.appUrl}/sites/${alert.siteId}/alertes?alert=${alert.id}`
 const clean = (value, max = 600) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+const MADAGASCAR_UTC_OFFSET_HOURS = 3
+
+/** Madagascar reste à UTC+3 sans changement saisonnier ; le serveur peut, lui, être en UTC. */
+function madagascarLocalDate(date) {
+  return new Date(date.getTime() + MADAGASCAR_UTC_OFFSET_HOURS * 60 * 60 * 1000)
+}
+
+function madagascarDateTimeToUtc(year, monthIndex, day, hour) {
+  return new Date(Date.UTC(year, monthIndex, day, hour - MADAGASCAR_UTC_OFFSET_HOURS))
+}
 
 export const ruleLabel = (rule) => RULE_BY_KEY.get(rule)?.label ?? rule
 
 function formatDate(date) {
-  return new Date(date).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Paris' })
+  return new Date(date).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Indian/Antananarivo' })
 }
 
 /** Message court destiné à WhatsApp / SMS. */
@@ -51,7 +62,7 @@ export function buildEmail(alert, settings, { escalation = false } = {}) {
 
 /** Pendant la nuit, les alertes critiques partent uniquement par SMS. */
 export function isNight(date, settings) {
-  const hour = Number(new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', hour12: false, timeZone: 'Europe/Paris' }).format(date))
+  const hour = madagascarLocalDate(date).getUTCHours()
   const { nightStartHour, nightEndHour } = settings
   return nightStartHour <= nightEndHour ? hour >= nightStartHour && hour < nightEndHour : hour >= nightStartHour || hour < nightEndHour
 }
@@ -139,14 +150,28 @@ async function sendSms(address, message) {
 }
 
 async function sendEmail(address, subject, text, html) {
-  if (!env.resendApiKey) return { status: 'NON_CONFIGURE', error: 'L’envoi d’e-mail n’est pas configuré (RESEND_API_KEY).' }
+  if (!env.smtpHost || !env.smtpUser || !env.smtpPassword) {
+    return { status: 'NON_CONFIGURE', error: 'L’envoi SMTP n’est pas configuré (SMTP_HOST, SMTP_USER, SMTP_PASSWORD).' }
+  }
   if (!address) return { status: 'NON_CONFIGURE', error: 'Aucune adresse e-mail pour ce destinataire.' }
-  const payload = await postJson('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${env.resendApiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: env.alertEmailFrom, to: [address], subject, text, html }),
+  const transporter = nodemailer.createTransport({
+    host: env.smtpHost,
+    port: env.smtpPort,
+    secure: env.smtpSecure,
+    requireTLS: !env.smtpSecure,
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 20_000,
+    auth: { user: env.smtpUser, pass: env.smtpPassword },
   })
-  return { status: 'ENVOYE', ref: payload?.id ?? null }
+  const result = await transporter.sendMail({
+    from: env.alertEmailFrom || env.smtpUser,
+    to: address,
+    subject,
+    text,
+    html,
+  })
+  return { status: 'ENVOYE', ref: result.messageId ?? null }
 }
 
 /**
@@ -286,12 +311,16 @@ export async function processPendingDeliveries() {
 }
 
 function nightWindow(settings, now = new Date()) {
-  const end = new Date(now)
-  end.setHours(settings.dailyEmailHour, 0, 0, 0)
-  if (end > now) end.setDate(end.getDate() - 1)
-  const start = new Date(end)
-  start.setDate(start.getDate() - 1)
-  start.setHours(settings.nightStartHour, 0, 0, 0)
+  const localNow = madagascarLocalDate(now)
+  const endLocalDay = new Date(Date.UTC(localNow.getUTCFullYear(), localNow.getUTCMonth(), localNow.getUTCDate()))
+  let end = madagascarDateTimeToUtc(endLocalDay.getUTCFullYear(), endLocalDay.getUTCMonth(), endLocalDay.getUTCDate(), settings.dailyEmailHour)
+  if (end > now) {
+    endLocalDay.setUTCDate(endLocalDay.getUTCDate() - 1)
+    end = madagascarDateTimeToUtc(endLocalDay.getUTCFullYear(), endLocalDay.getUTCMonth(), endLocalDay.getUTCDate(), settings.dailyEmailHour)
+  }
+  const startLocalDay = new Date(endLocalDay)
+  startLocalDay.setUTCDate(startLocalDay.getUTCDate() - 1)
+  const start = madagascarDateTimeToUtc(startLocalDay.getUTCFullYear(), startLocalDay.getUTCMonth(), startLocalDay.getUTCDate(), settings.nightStartHour)
   return { start, end }
 }
 
@@ -300,8 +329,9 @@ export async function sendDailySummaries() {
   const global = await loadGlobalSettings()
   if (!global.dailyEmailEnabled) return 0
   const now = new Date()
-  if (now.getHours() < global.dailyEmailHour) return 0
-  const dayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  const localNow = madagascarLocalDate(now)
+  if (localNow.getUTCHours() < global.dailyEmailHour) return 0
+  const dayKey = `${localNow.getUTCFullYear()}-${String(localNow.getUTCMonth() + 1).padStart(2, '0')}-${String(localNow.getUTCDate()).padStart(2, '0')}`
   const sites = await prisma.site.findMany({ where: { active: true }, select: { id: true, name: true } })
   let sent = 0
   for (const site of sites) {
