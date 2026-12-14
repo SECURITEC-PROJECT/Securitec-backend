@@ -161,10 +161,11 @@ export function toEvent(row) {
   const timeText = valueFor(columns, row.values, [/heure/, /horaire/, /^h\.?e$/, /^h\.?s$/, /^hp$/, /arrivee/, /entree/])
   const occurredAt = parseOccurredAt(dateText, timeText, row.createdAt)
   const agent = eventAgent(row, columns)
+  const type = classifyEvent(sheet.name, columns, row.values)
   return {
     id: row.id,
-    type: classifyEvent(sheet.name, columns, row.values),
-    typeLabel: EVENT_TYPES[classifyEvent(sheet.name, columns, row.values)],
+    type,
+    typeLabel: EVENT_TYPES[type],
     description: describeEvent(columns, row.values),
     postId: sheet.post.id,
     postName: sheet.post.name,

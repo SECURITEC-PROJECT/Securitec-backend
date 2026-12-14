@@ -61,22 +61,25 @@ async function findDashboardSite(access, rawId) {
   return site
 }
 
-/** Toutes les lignes du site, avec la feuille, le poste et l'auteur nécessaires à l'analyse. */
-function loadSiteRows(siteId) {
-  return prisma.sheetRow.findMany({
-    where: { sheet: { post: { siteId } } },
-    include: {
+/** Lignes légères rattachées aux métadonnées de feuille déjà chargées. */
+async function loadSiteRows(sheets) {
+  if (sheets.length === 0) return []
+  const sheetsById = new Map(sheets.map((sheet) => [sheet.id, sheet]))
+  const rows = await prisma.sheetRow.findMany({
+    where: { sheetId: { in: sheets.map((sheet) => sheet.id) } },
+    select: {
+      id: true,
+      sheetId: true,
+      values: true,
+      sourceSheetName: true,
+      sourceRowIndex: true,
+      createdBy: true,
+      createdAt: true,
+      updatedAt: true,
       author: { select: { id: true, name: true } },
-      sheet: {
-        select: {
-          id: true,
-          name: true,
-          post: { select: { id: true, name: true, siteId: true } },
-          columns: { orderBy: { position: 'asc' }, select: { id: true, label: true, type: true, position: true } },
-        },
-      },
     },
   })
+  return rows.map((row) => ({ ...row, sheet: sheetsById.get(row.sheetId) }))
 }
 
 /**
@@ -87,7 +90,7 @@ async function syncAnomalies(siteId, rows) {
   const candidates = rows.filter((row) => isAnomalySheet(row.sheet))
   if (candidates.length === 0) return
 
-  const existing = await prisma.anomaly.findMany({ where: { siteId }, select: { id: true, rowId: true, status: true, responsibleId: true } })
+  const existing = await prisma.anomaly.findMany({ where: { siteId }, select: { id: true, rowId: true, status: true, responsibleId: true, updatedAt: true } })
   const byRow = new Map(existing.filter((entry) => entry.rowId).map((entry) => [entry.rowId, entry]))
   const toCreate = []
   const toRefresh = []
@@ -99,6 +102,9 @@ async function syncAnomalies(siteId, rows) {
       toCreate.push({ ...data, rowId: row.id })
       continue
     }
+    // Les lignes historiques sont relues pour les rapports, mais ne provoquent une écriture
+    // que si leur source a réellement changé depuis la dernière synchronisation.
+    if (row.updatedAt <= found.updatedAt) continue
     // Le contenu source reste synchronisé ; une gravité corrigée à la main et le suivi sont conservés.
     toRefresh.push({
       id: found.id,
@@ -114,7 +120,10 @@ async function syncAnomalies(siteId, rows) {
   }
 
   if (toCreate.length > 0) await prisma.anomaly.createMany({ data: toCreate, skipDuplicates: true })
-  for (const entry of toRefresh) await prisma.anomaly.update({ where: { id: entry.id }, data: entry.data })
+  for (let index = 0; index < toRefresh.length; index += 50) {
+    const batch = toRefresh.slice(index, index + 50)
+    await prisma.$transaction(batch.map((entry) => prisma.anomaly.update({ where: { id: entry.id }, data: entry.data })))
+  }
 }
 
 const commentDto = (comment) => ({
@@ -162,6 +171,15 @@ const anomalyInclude = {
   _count: { select: { comments: true } },
 }
 
+const dashboardAnomalyInclude = {
+  post: { select: { id: true, name: true } },
+  sheet: { select: { id: true, name: true } },
+  responsible: { select: { id: true, name: true } },
+  acknowledgedBy: { select: { name: true } },
+  closedBy: { select: { name: true } },
+  _count: { select: { comments: true } },
+}
+
 function sortAnomalies(list) {
   return [...list].sort(
     (a, b) =>
@@ -180,6 +198,18 @@ function averageHandlingMinutes(anomalies) {
 
 /** Postes et statuts de couverture : rouge = anomalie critique, orange = anomalie ouverte ou poste non couvert, vert sinon. */
 function postOverview({ posts, events, shifts, anomalies, dayFrom, dayTo, now }) {
+  const eventsByPost = new Map()
+  for (const event of events) {
+    const list = eventsByPost.get(event.postId) ?? []
+    list.push(event)
+    eventsByPost.set(event.postId, list)
+  }
+  const anomaliesByPost = new Map()
+  for (const anomaly of anomalies) {
+    const list = anomaliesByPost.get(anomaly.postId) ?? []
+    list.push(anomaly)
+    anomaliesByPost.set(anomaly.postId, list)
+  }
   const activePostIds = new Set(
     shifts
       .filter((shift) => shift.postId && shift.startsAt <= now && shift.endsAt >= now)
@@ -190,8 +220,8 @@ function postOverview({ posts, events, shifts, anomalies, dayFrom, dayTo, now })
   )
 
   return posts.map((post) => {
-    const postEvents = events.filter((event) => event.postId === post.id)
-    const postAnomalies = anomalies.filter((anomaly) => anomaly.postId === post.id)
+    const postEvents = eventsByPost.get(post.id) ?? []
+    const postAnomalies = anomaliesByPost.get(post.id) ?? []
     const open = postAnomalies.filter((anomaly) => anomaly.status !== 'RESOLUE')
     const critical = open.filter((anomaly) => anomaly.severity === 'CRITIQUE')
     const roundsToday = postEvents.filter((event) => event.type === 'RONDE' && new Date(event.occurredAt) >= dayFrom && new Date(event.occurredAt) < dayTo).length
@@ -219,25 +249,10 @@ function postOverview({ posts, events, shifts, anomalies, dayFrom, dayTo, now })
   })
 }
 
-const rejectionDto = (rejection) => ({
-  id: rejection.id,
-  siteId: rejection.siteId,
-  postId: rejection.postId,
-  postName: rejection.post?.name ?? null,
-  sheetId: rejection.sheetId,
-  sheetName: rejection.sheet?.name ?? rejection.sheetName,
-  sourceSheetName: rejection.sourceSheetName,
-  sourceRowIndex: rejection.sourceRowIndex,
-  rawData: rejection.rawData ?? {},
-  reason: rejection.reason,
-  importedBy: rejection.importedBy?.name ?? null,
-  importedAt: rejection.importedAt.toISOString(),
-})
-
 /** Données communes au tableau de bord et aux rapports : site, postes, lignes, événements, anomalies, rejets. */
 async function buildSiteContext(access, siteId) {
   const site = await findDashboardSite(access, siteId)
-  const [posts, users, rows, anomaliesBefore, rejections, rejectionTotal] = await Promise.all([
+  const [posts, users, sheets, rejectionTotal, shifts] = await Promise.all([
     prisma.post.findMany({
       where: { siteId: site.id },
       orderBy: { name: 'asc' },
@@ -250,25 +265,27 @@ async function buildSiteContext(access, siteId) {
       },
     }),
     prisma.user.findMany({ where: { siteId: site.id, active: true }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
-    loadSiteRows(site.id),
-    prisma.anomaly.findMany({ where: { siteId: site.id }, select: { id: true } }),
-    prisma.importRejection.findMany({
-      where: { siteId: site.id },
-      orderBy: { importedAt: 'desc' },
-      take: MAX_REJECTIONS,
-      include: { post: { select: { name: true } }, sheet: { select: { name: true } }, importedBy: { select: { name: true } } },
+    prisma.postSheet.findMany({
+      where: { post: { siteId: site.id } },
+      select: {
+        id: true,
+        name: true,
+        post: { select: { id: true, name: true, siteId: true } },
+        columns: { orderBy: { position: 'asc' }, select: { id: true, label: true, type: true, position: true } },
+      },
     }),
     prisma.importRejection.count({ where: { siteId: site.id } }),
+    prisma.shift.findMany({
+      where: { siteId: site.id },
+      select: { id: true, userId: true, postId: true, startsAt: true, endsAt: true },
+    }),
   ])
 
+  const rows = await loadSiteRows(sheets)
   await syncAnomalies(site.id, rows)
 
-  const anomalies = await prisma.anomaly.findMany({ where: { siteId: site.id }, include: anomalyInclude })
+  const anomalies = await prisma.anomaly.findMany({ where: { siteId: site.id }, include: dashboardAnomalyInclude })
   const events = rows.map(toEvent).sort((a, b) => new Date(b.occurredAt) - new Date(a.occurredAt))
-  const shifts = await prisma.shift.findMany({
-    where: { siteId: site.id },
-    select: { id: true, userId: true, postId: true, startsAt: true, endsAt: true },
-  })
 
   return {
     site,
@@ -278,9 +295,7 @@ async function buildSiteContext(access, siteId) {
     events,
     shifts,
     anomalies: sortAnomalies(anomalies),
-    rejections,
     rejectionTotal,
-    anomaliesSynced: anomalies.length > anomaliesBefore.length,
   }
 }
 
@@ -333,7 +348,6 @@ dashboardRouter.get('/overview', async (req, res) => {
     posts,
     anomalies: anomalies.map(anomalyDto),
     events: context.events.slice(0, 50),
-    rejections: context.rejections.map(rejectionDto),
     rejectionTotal: context.rejectionTotal,
     agents,
     users: context.users,
@@ -545,6 +559,21 @@ dashboardRouter.get('/reports', async (req, res) => {
 })
 
 // ------------------------------------------------------------------------------------------ Rejets d'import
+
+const rejectionDto = (rejection) => ({
+  id: rejection.id,
+  siteId: rejection.siteId,
+  postId: rejection.postId,
+  postName: rejection.post?.name ?? null,
+  sheetId: rejection.sheetId,
+  sheetName: rejection.sheet?.name ?? rejection.sheetName,
+  sourceSheetName: rejection.sourceSheetName,
+  sourceRowIndex: rejection.sourceRowIndex,
+  rawData: rejection.rawData ?? {},
+  reason: rejection.reason,
+  importedBy: rejection.importedBy?.name ?? null,
+  importedAt: rejection.importedAt.toISOString(),
+})
 
 dashboardRouter.get('/rejections', async (req, res) => {
   const site = await findDashboardSite(req.access, typeof req.query.siteId === 'string' ? req.query.siteId : '')
