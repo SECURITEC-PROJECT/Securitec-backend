@@ -6,7 +6,7 @@ import { escalatePending, processPendingDeliveries, sendDailySummaries } from '.
  * - détection des anomalies toutes les 5 minutes ;
  * - bascule WhatsApp → SMS pour les messages sans livraison ;
  * - escalade des alertes critiques non prises en charge après 15 minutes ;
- * - récapitulatif quotidien à 07:00, heure de Madagascar (Indian/Antananarivo, UTC+3).
+ * - récapitulatifs quotidiens à l'heure configurée pour chaque site (heure de Madagascar, UTC+3).
  * Une seule instance de planificateur est démarrée par processus (voir server.js).
  */
 

@@ -167,8 +167,13 @@ export async function loadEffectiveSettings(siteId) {
     supervisorIds: Array.isArray(site?.supervisorIds) ? site.supervisorIds : [],
     securityManagerIds: Array.isArray(site?.securityManagerIds) ? site.securityManagerIds : [],
     roundTimes: roundTimes.filter((time) => /^\d{2}:\d{2}$/.test(String(time))).slice(0, 48),
-    dailyEmailEnabled: global.dailyEmailEnabled,
-    dailyEmailHour: clampInt(global.dailyEmailHour, 7, 0, 23),
+    dailyEmailEnabled: site?.dailyEmailEnabled ?? global.dailyEmailEnabled,
+    inheritedDailyEmailEnabled: site?.dailyEmailEnabled === null || site?.dailyEmailEnabled === undefined,
+    dailyEmailHour: clampInt(site?.dailyEmailHour ?? global.dailyEmailHour, 7, 0, 23),
+    inheritedDailyEmailHour: site?.dailyEmailHour === null || site?.dailyEmailHour === undefined,
+    dailyEmailRecipients: Array.isArray(site?.dailyEmailRecipients)
+      ? site.dailyEmailRecipients.filter((address) => typeof address === 'string')
+      : [],
     nightStartHour: clampInt(global.nightStartHour, 22, 0, 23),
     nightEndHour: clampInt(global.nightEndHour, 6, 0, 23),
     whatsappFallbackMinutes: clampInt(global.whatsappFallbackMinutes, 2, 1, 60),

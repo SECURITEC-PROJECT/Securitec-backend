@@ -363,6 +363,15 @@ const parseTimes = (value) => {
   return [...new Set(value.map((time) => String(time).trim()).filter((time) => /^\d{2}:\d{2}$/.test(time)))].slice(0, 48).sort()
 }
 
+const parseEmailAddresses = (value) => {
+  if (!Array.isArray(value)) throw new HttpError(400, 'La liste des adresses e-mail est invalide.')
+  const addresses = [...new Set(value.map((address) => String(address).trim().toLowerCase()).filter(Boolean))]
+  if (addresses.length > 50 || addresses.some((address) => address.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address))) {
+    throw new HttpError(400, 'Vérifiez les adresses e-mail (50 maximum).')
+  }
+  return addresses
+}
+
 alertsRouter.get('/settings', view, async (req, res) => {
   const site = await resolveSite(req.access, typeof req.query.siteId === 'string' ? req.query.siteId : '')
   const [settings, users] = await Promise.all([
@@ -390,7 +399,10 @@ alertsRouter.get('/settings', view, async (req, res) => {
           securityManagerIds: settings.securityManagerIds,
           roundTimes: settings.roundTimes,
           dailyEmailEnabled: settings.dailyEmailEnabled,
+          inheritedDailyEmailEnabled: settings.inheritedDailyEmailEnabled,
           dailyEmailHour: settings.dailyEmailHour,
+          inheritedDailyEmailHour: settings.inheritedDailyEmailHour,
+          dailyEmailRecipients: settings.dailyEmailRecipients,
           nightStartHour: settings.nightStartHour,
           nightEndHour: settings.nightEndHour,
           whatsappFallbackMinutes: settings.whatsappFallbackMinutes,
@@ -466,6 +478,15 @@ alertsRouter.put('/settings', configure, async (req, res) => {
   }
   if (body.thresholds) data.thresholds = normalizeThresholds(body.thresholds, current.thresholds)
   if (body.roundTimes !== undefined) data.roundTimes = parseTimes(body.roundTimes)
+  if (body.dailyEmailEnabled === 'inherit') data.dailyEmailEnabled = null
+  else if (typeof body.dailyEmailEnabled === 'boolean') data.dailyEmailEnabled = body.dailyEmailEnabled
+  if (body.dailyEmailHour === 'inherit') data.dailyEmailHour = null
+  else if (body.dailyEmailHour !== undefined) {
+    const hour = Number(body.dailyEmailHour)
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new HttpError(400, 'L’heure du récapitulatif doit être comprise entre 0 et 23.')
+    data.dailyEmailHour = hour
+  }
+  if (body.dailyEmailRecipients !== undefined) data.dailyEmailRecipients = parseEmailAddresses(body.dailyEmailRecipients)
   for (const [key, field] of [['supervisorIds', 'supervisorIds'], ['securityManagerIds', 'securityManagerIds']]) {
     if (body[key] === undefined) continue
     if (!Array.isArray(body[key])) throw new HttpError(400, 'La liste des destinataires est invalide.')

@@ -1,7 +1,7 @@
 import nodemailer from 'nodemailer'
 import { env } from '../config/env.js'
 import { prisma } from '../config/prisma.js'
-import { CHANNELS, DELIVERY_STATUSES, RULE_BY_KEY, SEVERITIES, loadEffectiveSettings, loadGlobalSettings } from './config.js'
+import { CHANNELS, DELIVERY_STATUSES, RULE_BY_KEY, SEVERITIES, loadEffectiveSettings } from './config.js'
 
 /**
  * Envoi des alertes : Dashboard, WhatsApp Business Cloud (principal), SMS Twilio (secours) et SMTP (e-mail).
@@ -326,16 +326,14 @@ function nightWindow(settings, now = new Date()) {
 
 /** Récapitulatif quotidien à l'heure configurée (07:00 par défaut) : anomalies de la nuit par site. */
 export async function sendDailySummaries() {
-  const global = await loadGlobalSettings()
-  if (!global.dailyEmailEnabled) return 0
   const now = new Date()
   const localNow = madagascarLocalDate(now)
-  if (localNow.getUTCHours() < global.dailyEmailHour) return 0
   const dayKey = `${localNow.getUTCFullYear()}-${String(localNow.getUTCMonth() + 1).padStart(2, '0')}-${String(localNow.getUTCDate()).padStart(2, '0')}`
   const sites = await prisma.site.findMany({ where: { active: true }, select: { id: true, name: true } })
   let sent = 0
   for (const site of sites) {
     const settings = await loadEffectiveSettings(site.id)
+    if (!settings.dailyEmailEnabled || localNow.getUTCHours() < settings.dailyEmailHour) continue
     const { start, end } = nightWindow(settings, now)
     const alerts = await prisma.alert.findMany({
       where: { siteId: site.id, detectedAt: { gte: start, lte: end } },
@@ -346,10 +344,7 @@ export async function sendDailySummaries() {
     const dedupeKey = `daily:${site.id}:${dayKey}`
     if (await prisma.notificationLog.findFirst({ where: { dedupeKey: { startsWith: dedupeKey } }, select: { id: true } })) continue
 
-    const recipients = await prisma.user.findMany({
-      where: { active: true, profile: { in: [1, 3] }, details: { isNot: null } },
-      select: { id: true, name: true, details: { select: { email: true } } },
-    })
+    const recipients = [...new Set(settings.dailyEmailRecipients.map((address) => address.trim().toLowerCase()).filter(Boolean))]
     const lines = alerts.map((alert) => `- [${SEVERITIES[alert.severity]}] ${ruleLabel(alert.rule)} · ${alert.post?.name ?? 'site'} · ${formatDate(alert.detectedAt)} · ${alert.title} (${alert.status === 'RESOLUE' ? 'traitée' : alert.status === 'PRISE_EN_CHARGE' ? 'en cours' : 'en attente'})`)
     const body = [
       `Récapitulatif des anomalies détectées entre ${formatDate(start)} et ${formatDate(end)} — ${site.name}.`,
@@ -360,8 +355,8 @@ export async function sendDailySummaries() {
       `Dashboard : ${env.appUrl}/sites/${site.id}/alertes`,
     ].join('\n')
     const critical = alerts.filter((alert) => alert.severity === 'CRITIQUE').length
-    for (const recipient of recipients) {
-      const address = recipient.details?.email ?? ''
+    for (const [index, address] of recipients.entries()) {
+      const recipientName = address
       const result = settings.simulationMode
         ? { status: 'SIMULE', error: 'Mode simulation : récapitulatif non envoyé.' }
         : await sendEmail(address, `[SECURITEC] Récapitulatif nuit — ${site.name} (${alerts.length} anomalie(s), ${critical} critique(s))`, body, `<pre style="font-family:Arial,sans-serif;white-space:pre-wrap">${body.replace(/[<>&]/g, (char) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[char]))}</pre>`).catch((error) => ({ status: 'ECHEC', error: error.message }))
@@ -369,14 +364,14 @@ export async function sendDailySummaries() {
         data: {
           channel: 'EMAIL',
           recipientKind: 'RECAPITULATIF',
-          recipientName: recipient.name,
+          recipientName,
           recipientAddress: address,
           status: result.status,
           simulated: settings.simulationMode,
           providerRef: result.ref ?? null,
           error: result.error ?? null,
           payload: body,
-          dedupeKey: `${dedupeKey}:${recipient.id}`,
+          dedupeKey: `${dedupeKey}:${index}`,
           sentAt: result.status === 'ENVOYE' ? new Date() : null,
           deliveredAt: result.status === 'ENVOYE' ? new Date() : null,
         },
@@ -386,7 +381,7 @@ export async function sendDailySummaries() {
     // Aucun destinataire configuré : on garde tout de même une trace du récapitulatif.
     if (recipients.length === 0) {
       await prisma.notificationLog.create({
-        data: { channel: 'EMAIL', recipientKind: 'RECAPITULATIF', recipientName: 'Aucun destinataire', recipientAddress: '', status: 'NON_CONFIGURE', error: 'Aucun responsable SECURITEC avec adresse e-mail.', payload: body, dedupeKey },
+        data: { channel: 'EMAIL', recipientKind: 'RECAPITULATIF', recipientName: 'Aucun destinataire', recipientAddress: '', status: 'NON_CONFIGURE', error: 'Aucune adresse e-mail configurée pour ce site.', payload: body, dedupeKey },
       })
     }
   }
