@@ -155,7 +155,21 @@ sheetsRouter.get('/', sheetsGate, async (req, res) => {
 sheetsRouter.get('/google-sheets/tabs', sheetsGate, async (req, res) => {
   const spreadsheetId = parseSpreadsheetId(req.query.url)
   const tabs = await listSpreadsheetTabs(spreadsheetId)
-  res.json({ spreadsheetId, tabs })
+  const postId = typeof req.query.postId === 'string' ? req.query.postId : ''
+  if (!postId) return res.json({ spreadsheetId, tabs, existingCount: 0 })
+  if (!UUID.test(postId)) throw new HttpError(400, 'Le poste de garde est invalide.')
+  const post = await prisma.post.findFirst({ where: { id: postId, active: true }, select: { id: true, siteId: true } })
+  if (!post) throw new HttpError(404, 'Poste introuvable ou désactivé.')
+  assertSiteScope(req.access, post.siteId)
+
+  // Exclut les feuilles déjà présentes et les onglets importés dans une feuille renommée ou archivée.
+  const [sheets, importedRows] = await Promise.all([
+    prisma.postSheet.findMany({ where: { postId }, select: { name: true } }),
+    prisma.sheetRow.findMany({ where: { sheet: { postId }, sourceSheetName: { not: null } }, select: { sourceSheetName: true }, distinct: ['sourceSheetName'] }),
+  ])
+  const existingNames = new Set([...sheets.map((sheet) => sheet.name), ...importedRows.map((row) => row.sourceSheetName)].map(normalizeLabel).filter(Boolean))
+  const newTabs = tabs.filter((tab) => !existingNames.has(normalizeLabel(tab.title)))
+  res.json({ spreadsheetId, tabs: newTabs, existingCount: tabs.length - newTabs.length })
 })
 
 sheetsRouter.get('/:id', sheetsGate, async (req, res) => {
@@ -705,11 +719,21 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
     .map((tab) => (typeof tab?.title === 'string' ? tab.title : ''))
     .filter((title, index, titles) => title && titles.indexOf(title) === index)
 
+  const [existingSheets, previouslyImportedRows] = await Promise.all([
+    prisma.postSheet.findMany({ where: { postId: post.id }, select: { name: true } }),
+    prisma.sheetRow.findMany({ where: { sheet: { postId: post.id }, sourceSheetName: { not: null } }, select: { sourceSheetName: true }, distinct: ['sourceSheetName'] }),
+  ])
+  const existingNames = new Set([...existingSheets.map((sheet) => sheet.name), ...previouslyImportedRows.map((row) => row.sourceSheetName)].map(normalizeLabel).filter(Boolean))
   const results = []
   for (const title of requested) {
     const tab = byTitle.get(title)
     if (!tab) {
       results.push({ title, gid: undefined, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: "Cet onglet n'existe plus dans le document." })
+      continue
+    }
+
+    if (existingNames.has(normalizeLabel(title))) {
+      results.push({ title, gid: tab.gid, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: 'Cette feuille existe déjà dans ce poste et ne sera pas importée à nouveau.' })
       continue
     }
 
