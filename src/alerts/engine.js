@@ -315,11 +315,11 @@ async function saveCandidates({ site, settings, candidates, trigger }) {
           message: `Message retenu : une alerte de la même règle a déjà été envoyée sur ce poste il y a moins de ${settings.antiSpamMinutes} minutes.`,
         },
       }).catch(() => {})
+      await notifyAlert(alert, settings, { dashboardOnly: true })
       continue
     }
 
     await notifyAlert(alert, settings)
-    notified += 1
   }
   return { detected: fresh.length, notified, suppressed }
 }

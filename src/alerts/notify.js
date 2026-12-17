@@ -2,6 +2,7 @@ import nodemailer from 'nodemailer'
 import { env } from '../config/env.js'
 import { prisma } from '../config/prisma.js'
 import { CHANNELS, DELIVERY_STATUSES, RULE_BY_KEY, SEVERITIES, loadEffectiveSettings } from './config.js'
+import { publishNotificationRefresh } from '../notifications/sse.js'
 
 /**
  * Envoi des alertes : Dashboard, WhatsApp Business Cloud (principal), SMS Twilio (secours) et SMTP (e-mail).
@@ -82,14 +83,14 @@ export async function resolveRecipients(alert, settings, kinds) {
     const selected = byIds(settings.supervisorIds)
     const supervisors = selected.length > 0 ? selected : byProfile(2)
     for (const user of supervisors.length > 0 ? supervisors : byProfile(3)) {
-      recipients.push({ kind: 'SUPERVISEUR', name: user.name, email: user.details?.email ?? '', phone: user.details?.phone ?? '' })
+      recipients.push({ kind: 'SUPERVISEUR', userId: user.id, name: user.name, email: user.details?.email ?? '', phone: user.details?.phone ?? '' })
     }
   }
   if (wanted.has('RESPONSABLE_SECURITE')) {
     const selected = byIds(settings.securityManagerIds)
     const managers = selected.length > 0 ? selected : byProfile(3)
     for (const user of managers) {
-      recipients.push({ kind: 'RESPONSABLE_SECURITE', name: user.name, email: user.details?.email ?? '', phone: user.details?.phone ?? '' })
+      recipients.push({ kind: 'RESPONSABLE_SECURITE', userId: user.id, name: user.name, email: user.details?.email ?? '', phone: user.details?.phone ?? '' })
     }
   }
   if (wanted.has('DEVELOPPEMENT')) {
@@ -99,7 +100,7 @@ export async function resolveRecipients(alert, settings, kinds) {
   // Un même compte ne reçoit qu'une fois le message (s'il est à la fois superviseur et responsable).
   const seen = new Set()
   return recipients.filter((recipient) => {
-    const key = `${recipient.kind}:${recipient.name}`
+    const key = recipient.userId ? `USER:${recipient.userId}` : `${recipient.kind}:${recipient.name}`
     if (seen.has(key)) return false
     seen.add(key)
     return true
@@ -178,7 +179,7 @@ async function sendEmail(address, subject, text, html) {
  * Crée la trace Dashboard et tente les envois externes pour une alerte.
  * Renvoie les notifications créées et le nombre d'envois réellement tentés.
  */
-export async function notifyAlert(alert, settings, { escalation = false, kinds } = {}) {
+export async function notifyAlert(alert, settings, { escalation = false, kinds, dashboardOnly = false } = {}) {
   const rule = RULE_BY_KEY.get(alert.rule)
   const targetKinds = kinds ?? (escalation ? ['SUPERVISEUR', 'RESPONSABLE_SECURITE'] : rule?.recipients ?? ['SUPERVISEUR'])
   const message = buildMessage(alert, settings, { escalation })
@@ -212,39 +213,55 @@ export async function notifyAlert(alert, settings, { escalation = false, kinds }
   // Dashboard : toute alerte y figure, même en simulation.
   await record('DASHBOARD', { kind: targetKinds[0] ?? 'SUPERVISEUR', name: 'Dashboard SECURITEC', email: '', phone: '' }, { status: 'LIVRE' })
 
-  for (const recipient of recipients) {
-    if (settings.simulationMode) {
-      for (const channel of ['WHATSAPP', 'SMS', 'EMAIL']) {
-        if (!settings.channels[channel]) continue
-        await record(channel, recipient, { status: 'SIMULE', error: 'Mode simulation : aucun message envoyé.' })
+  if (!dashboardOnly) {
+    for (const recipient of recipients) {
+      if (settings.simulationMode) {
+        for (const channel of ['WHATSAPP', 'SMS', 'EMAIL']) {
+          if (!settings.channels[channel]) continue
+          await record(channel, recipient, { status: 'SIMULE', error: 'Mode simulation : aucun message envoyé.' })
+        }
+        continue
       }
-      continue
-    }
 
-    if (night && alert.severity === 'CRITIQUE') {
-      // La nuit, seules les alertes critiques sortent, et uniquement par SMS.
-      if (settings.channels.SMS && recipient.phone) {
+      if (night && alert.severity === 'CRITIQUE') {
+        // La nuit, seules les alertes critiques sortent, et uniquement par SMS.
+        if (settings.channels.SMS && recipient.phone) {
+          const result = await sendSms(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
+          await record('SMS', recipient, result)
+        }
+        continue
+      }
+
+      let whatsappSent = false
+      if (settings.channels.WHATSAPP && recipient.phone) {
+        const result = await sendWhatsApp(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
+        await record('WHATSAPP', recipient, result)
+        whatsappSent = result.status === 'ENVOYE' || result.status === 'EN_ATTENTE'
+      }
+      // Secours immédiat si WhatsApp est indisponible ou échoue ; sinon le traitement différé bascule après le délai.
+      if (!whatsappSent && settings.channels.SMS && recipient.phone) {
         const result = await sendSms(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
         await record('SMS', recipient, result)
       }
-      continue
+      if (settings.channels.EMAIL && recipient.email && (alert.severity === 'CRITIQUE' || alert.severity === 'MAJEUR')) {
+        const result = await sendEmail(recipient.email, email.subject, email.text, email.html).catch((error) => ({ status: 'ECHEC', error: error.message }))
+        await record('EMAIL', recipient, result)
+      }
     }
+  }
 
-    let whatsappSent = false
-    if (settings.channels.WHATSAPP && recipient.phone) {
-      const result = await sendWhatsApp(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
-      await record('WHATSAPP', recipient, result)
-      whatsappSent = result.status === 'ENVOYE' || result.status === 'EN_ATTENTE'
-    }
-    // Secours immédiat si WhatsApp est indisponible ou échoue ; sinon le traitement différé bascule après le délai.
-    if (!whatsappSent && settings.channels.SMS && recipient.phone) {
-      const result = await sendSms(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
-      await record('SMS', recipient, result)
-    }
-    if (settings.channels.EMAIL && recipient.email && (alert.severity === 'CRITIQUE' || alert.severity === 'MAJEUR')) {
-      const result = await sendEmail(recipient.email, email.subject, email.text, email.html).catch((error) => ({ status: 'ECHEC', error: error.message }))
-      await record('EMAIL', recipient, result)
-    }
+  const internalRecipients = [...new Map(recipients.filter((recipient) => recipient.userId).map((recipient) => [recipient.userId, recipient])).values()]
+  if (internalRecipients.length > 0) {
+    await prisma.notification.createMany({
+      data: internalRecipients.map((recipient) => ({
+        userId: recipient.userId,
+        type: escalation ? 'ALERT_ESCALATION' : 'ALERT',
+        title: escalation ? 'Relance d’alerte' : `[${SEVERITIES[alert.severity] ?? alert.severity}] ${ruleLabel(alert.rule)}`,
+        body: `${alert.site?.name ?? 'Site'}${alert.post?.name ? ` · ${alert.post.name}` : ''}\n${clean(alert.title, 180)}\n${clean(alert.description, 320)}`,
+        alertId: alert.id,
+      })),
+    })
+    publishNotificationRefresh(internalRecipients.map((recipient) => recipient.userId))
   }
 
   await prisma.$transaction([
@@ -253,7 +270,9 @@ export async function notifyAlert(alert, settings, { escalation = false, kinds }
       data: {
         alertId: alert.id,
         type: escalation ? 'ESCALADE' : 'NOTIFICATION',
-        message: settings.simulationMode
+        message: dashboardOnly
+          ? `Alerte visible dans le Dashboard : ${recipients.length} destinataire(s), envoi externe retenu par l’anti-spam.`
+          : settings.simulationMode
           ? `Mode simulation : ${recipients.length} destinataire(s) ciblé(s), aucun message envoyé.`
           : `${recipients.length} destinataire(s) ciblé(s) (WhatsApp, SMS de secours et e-mail selon la configuration).`,
       },

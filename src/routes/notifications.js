@@ -3,6 +3,7 @@ import { prisma } from '../config/prisma.js'
 import { HttpError } from '../middleware/errors.js'
 import { PROFILES } from '../permissions/catalog.js'
 import { ESCALATION } from './reports.js'
+import { subscribeNotifications } from '../notifications/sse.js'
 
 /** Notifications de l'utilisateur connecté (/api/notifications) : chacun ne voit que les siennes. */
 export const notificationsRouter = Router()
@@ -17,7 +18,10 @@ notificationsRouter.get('/', async (req, res) => {
       where: { userId: access.id },
       orderBy: { createdAt: 'desc' },
       take: LIMIT,
-      include: { report: { select: { siteId: true, sheetId: true, postId: true, rowId: true, toProfile: true, resolvedAt: true, children: { where: { reporterId: access.id }, select: { id: true } } } } },
+      include: {
+        report: { select: { siteId: true, sheetId: true, postId: true, rowId: true, toProfile: true, resolvedAt: true, children: { where: { reporterId: access.id }, select: { id: true } } } },
+        alert: { select: { id: true, siteId: true, status: true } },
+      },
     }),
     prisma.notification.count({ where: { userId: access.id, readAt: null } }),
   ])
@@ -37,13 +41,20 @@ notificationsRouter.get('/', async (req, res) => {
       createdAt: note.createdAt,
       read: note.readAt !== null,
       // Ouvrir la feuille met en avant la ligne signalée (paramètre `row`).
-      link: note.report && (assigned === null || assigned.has(note.report.postId)) ? `/sites/${note.report.siteId}/feuilles/${note.report.sheetId}${note.report.rowId ? `?row=${note.report.rowId}` : ''}` : null,
+      link: note.alert
+        ? `/sites/${note.alert.siteId}/alertes?alert=${note.alert.id}`
+        : note.report && (assigned === null || assigned.has(note.report.postId))
+          ? `/sites/${note.report.siteId}/feuilles/${note.report.sheetId}${note.report.rowId ? `?row=${note.report.rowId}` : ''}`
+          : null,
       reportId: note.reportId,
-      status: note.report ? (note.report.resolvedAt ? 'resolved' : 'open') : null,
+      alertId: note.alertId,
+      status: note.report ? (note.report.resolvedAt ? 'resolved' : 'open') : note.alert ? (note.alert.status === 'RESOLUE' ? 'resolved' : 'open') : null,
       // Un destinataire (ou l'administrateur) peut marquer un signalement ouvert comme traité.
       canResolve: Boolean(note.report && note.type === 'REPORT' && !note.report.resolvedAt),
       // Transmissible si le signalement est adressé à ce niveau et que l'utilisateur ne l'a pas déjà transmis.
       canEscalate: Boolean(note.report && note.type === 'REPORT' && !note.report.resolvedAt && canEscalateHere && note.report.toProfile === access.profile && note.report.children.length === 0),
+      // Ajout des données d'alerte si présentes
+      alert: note.alert ? { id: note.alert.id, siteId: note.alert.siteId, status: note.alert.status } : null,
     })),
   })
 })
@@ -57,4 +68,8 @@ notificationsRouter.post('/:id/read', async (req, res) => {
   if (!UUID.test(req.params.id)) throw new HttpError(404, 'Notification introuvable.')
   const { count } = await prisma.notification.updateMany({ where: { id: req.params.id, userId: req.access.id, readAt: null }, data: { readAt: new Date() } })
   res.json({ updated: count })
+})
+
+notificationsRouter.get('/stream', (req, res) => {
+  subscribeNotifications(req, res, req.access.id)
 })

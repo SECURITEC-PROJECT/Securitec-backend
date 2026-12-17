@@ -357,10 +357,13 @@ model Notification {
   body      String       @default("") @db.Text
   reportId  String?      @map("report_id") @db.Uuid
   report    SheetReport? @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  alertId   String?      @map("alert_id") @db.Uuid
+  alert     Alert?       @relation(fields: [alertId], references: [id], onDelete: Cascade)
   readAt    DateTime?    @map("read_at") @db.Timestamptz(6)
   createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@index([userId, readAt, createdAt])
+  @@index([alertId, createdAt])
   @@map("notification")
 }
 
@@ -590,6 +593,7 @@ model Alert {
   lastNotifiedAt   DateTime?       @map("last_notified_at") @db.Timestamptz(6)
   actions          AlertAction[]
   notifications    NotificationLog[]
+  dashboardNotifications Notification[]
   createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
 

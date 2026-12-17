@@ -19,6 +19,7 @@ import {
 } from '../alerts/config.js'
 import { isScanning, lastScan, runAlertScan } from '../alerts/engine.js'
 import { escalatePending, processPendingDeliveries, ruleLabel, sendDailySummaries } from '../alerts/notify.js'
+import { publishNotificationRefresh } from '../notifications/sse.js'
 
 /**
  * Gestion des alertes automatiques (/api/alerts) : liste filtrable, détail, prise en charge,
@@ -320,6 +321,7 @@ alertsRouter.post('/:id/acknowledge', manage, async (req, res) => {
       data: { alertId: current.id, type: 'PRISE_EN_CHARGE', message: `${req.access.name} a pris en charge l’alerte.`, actorId: req.access.id },
     }),
   ])
+  await publishAlertNotifications(current.id)
   res.json({ alert: alertDto(await prisma.alert.findUniqueOrThrow({ where: { id: current.id }, include: alertInclude })) })
 })
 
@@ -341,9 +343,10 @@ alertsRouter.post('/:id/resolve', manage, async (req, res) => {
     }),
     prisma.notificationLog.updateMany({ where: { alertId: current.id, acknowledgedAt: null }, data: { acknowledgedAt: now } }),
     prisma.alertAction.create({
-      data: { alertId: current.id, type: 'RESOLUTION', message: note ? `${req.access.name} a résolu l’alerte : ${note}` : `${req.access.name} a résolu l’alerte.`, actorId: req.access.id },
+      data: { alertId: current.id, type: 'RESOLUTIONS', message: note ? `${req.access.name} a résolu l’alerte : ${note}` : `${req.access.name} a résolu l’alerte.`, actorId: req.access.id },
     }),
   ])
+  await publishAlertNotifications(current.id)
   res.json({ alert: alertDto(await prisma.alert.findUniqueOrThrow({ where: { id: current.id }, include: alertInclude })) })
 })
 
@@ -354,6 +357,7 @@ alertsRouter.post('/:id/comment', manage, async (req, res) => {
   if (message.length > 2000) throw new HttpError(400, 'Le commentaire est trop long (2000 caractères maximum).')
   const action = await addAction(current.id, 'COMMENTAIRE', message, req.access.id)
   res.status(201).json({ action: actionDto(await prisma.alertAction.findUniqueOrThrow({ where: { id: action.id }, include: { actor: { select: { name: true } } } })) })
+  await publishAlertNotifications(current.id)
 })
 
 // ----------------------------------------------------------------------------------- Paramétrage
@@ -515,3 +519,8 @@ alertsRouter.post('/scan', configure, async (req, res) => {
   if (tasks.dailySummary) extra.summaries = await sendDailySummaries()
   res.json({ scan: summary, ...extra })
 })
+
+async function publishAlertNotifications(alertId) {
+  const recipients = await prisma.notification.findMany({ where: { alertId }, select: { userId: true }, distinct: ['userId'] })
+  publishNotificationRefresh(recipients.map((recipient) => recipient.userId))
+}
