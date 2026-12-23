@@ -589,18 +589,19 @@ sheetsRouter.post('/:id/import/google-sheets', sheetsGate, async (req, res) => {
         continue
       }
       seen.add(key)
-      toCreate.push(values)
+      toCreate.push({ values, sourceRowIndex: header.index + index + 2 })
       imported += 1
     }
 
     if (toCreate.length > 0) {
       await prisma.sheetRow.createMany({
-        data: toCreate.map((values) => ({
+        data: toCreate.map(({ values, sourceRowIndex }) => ({
           sheetId: sheet.id,
           values,
           createdBy: req.access.id,
           sourceSheetName: title.slice(0, 160),
           sourceSheetGid: tab.gid === undefined || tab.gid === null ? null : String(tab.gid).slice(0, 40),
+          sourceRowIndex,
         })),
       })
     }
@@ -768,7 +769,9 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
 
     const labels = []
     const usedLabels = new Set()
-    for (let index = 0; index < Math.min(headerRow.length, MAX_COLUMNS); index += 1) {
+    // Ignore les colonnes vides en fin de ligne d'en-tête (padding de l'export Google Sheets).
+    const headerWidth = headerRow.reduce((last, cell, index) => (String(cell ?? '').trim() ? index + 1 : last), 0)
+    for (let index = 0; index < Math.min(headerWidth, MAX_COLUMNS); index += 1) {
       let label = cleanText(headerRow[index], 120) || `Colonne ${index + 1}`
       const base = label
       let suffix = 2
@@ -858,18 +861,19 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
         continue
       }
       seen.add(key)
-      toCreate.push(values)
+      toCreate.push({ values, sourceRowIndex: headerIndex + rowIndex + 2 })
       imported += 1
     }
 
     if (toCreate.length > 0) {
       await prisma.sheetRow.createMany({
-        data: toCreate.map((values) => ({
+        data: toCreate.map(({ values, sourceRowIndex }) => ({
           sheetId: sheet.id,
           values,
           createdBy: req.access.id,
           sourceSheetName: title.slice(0, 160),
           sourceSheetGid: tab.gid === undefined || tab.gid === null ? null : String(tab.gid).slice(0, 40),
+          sourceRowIndex,
         })),
       })
     }

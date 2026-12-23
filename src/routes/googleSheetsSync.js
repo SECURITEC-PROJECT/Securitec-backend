@@ -21,6 +21,43 @@ function authorize(req) {
 
 const normalize = (value) => String(value ?? '').normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().replace(/\s+/g, ' ').trim()
 
+const pad2 = (value) => String(value).padStart(2, '0')
+
+/** Forme canonique d'une valeur, pour rapprocher une ligne Google Sheets d'une ligne importée (dates, heures, nombres…). */
+function canonicalValue(column, raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
+  if (column.type === 'NUMBER') {
+    const number = Number(text.replace(/\s/g, '').replace(',', '.'))
+    return Number.isFinite(number) ? String(number) : text
+  }
+  if (column.type === 'DATE') {
+    const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text)
+    if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`
+    const local = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/.exec(text)
+    if (!local) return text
+    const year = local[3].length === 2 ? 2000 + Number(local[3]) : Number(local[3])
+    return `${year}-${pad2(Number(local[2]))}-${pad2(Number(local[1]))}`
+  }
+  if (column.type === 'TIME') {
+    const match = /^(\d{1,2})[:h](\d{2})(?::\d{2})?$/.exec(text)
+    return match ? `${pad2(Number(match[1]))}:${match[2]}` : text
+  }
+  if (column.type === 'CHECKBOX') {
+    const value = normalize(text)
+    if (/^(oui|yes|true|vrai|1|x)$/.test(value)) return 'oui'
+    if (/^(non|no|false|faux|0)$/.test(value)) return 'non'
+    return value
+  }
+  if (column.type === 'SELECT') return normalize(text)
+  return text
+}
+
+/** Même ligne ? On compare toutes les colonnes de la feuille, dans leur forme canonique. */
+function isSameRow(columns, left, right) {
+  return columns.every((column) => canonicalValue(column, left?.[column.id]) === canonicalValue(column, right?.[column.id]))
+}
+
 // Applications Script → SECURITEC
 googleSheetsSyncRouter.post('/:sheetId/row', async (req, res) => {
   authorize(req)
@@ -73,14 +110,25 @@ googleSheetsSyncRouter.post('/:sheetId/row', async (req, res) => {
     return res.json({ action: 'deleted', rowId: existing?.id ?? null })
   }
 
+  // Les lignes issues de l'import initial n'ont pas encore de sourceRowIndex : on les adopte
+  // par contenu pour éviter de recréer un doublon lors du premier rapprochement.
+  let target = existing
+  if (!target && gid) {
+    const legacyRows = await prisma.sheetRow.findMany({
+      where: { sheetId: sheet.id, sourceSheetGid: gid, sourceRowIndex: null },
+      orderBy: { createdAt: 'asc' },
+    })
+    target = legacyRows.find((candidate) => isSameRow(sheet.columns.filter((column) => column.type !== 'ACTION'), candidate.values ?? {}, values)) ?? null
+  }
+
   const data = { values, sourceSheetName: sheetName, sourceSheetGid: gid, sourceRowIndex: rowIndex }
-  const row = existing
-    ? await prisma.sheetRow.update({ where: { id: existing.id }, data })
+  const row = target
+    ? await prisma.sheetRow.update({ where: { id: target.id }, data })
     : await prisma.sheetRow.create({ data: { sheetId: sheet.id, ...data } })
 
   // De nouvelles données viennent d'être importées : le moteur d'alertes les analyse sans attendre le scan périodique.
   requestAlertScanAfterImport()
-  res.json({ action: existing ? 'updated' : 'created', rowId: row.id })
+  res.json({ action: target ? 'updated' : 'created', rowId: row.id })
 })
 
 // SECURITEC → Applications Script
@@ -108,6 +156,8 @@ googleSheetsSyncRouter.get('/:sheetId/sheet', async (req, res) => {
   res.json({
     sheetName: sheet.name,
     headers: columns.map((column) => column.label),
+    // Seuls les en-têtes obligatoires doivent exister dans l'onglet Google.
+    requiredHeaders: columns.filter((column) => column.required).map((column) => column.label),
     rowIds: rows.map((row) => row.id),
     rows: values,
   })
