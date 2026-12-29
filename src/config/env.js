@@ -29,9 +29,13 @@ export const env = {
   twilioAccountSid: process.env.TWILIO_ACCOUNT_SID?.trim() || '',
   twilioAuthToken: process.env.TWILIO_AUTH_TOKEN?.trim() || '',
   twilioFrom: process.env.TWILIO_FROM?.trim() || '',
-  /** Récapitulatif quotidien et alertes par e-mail (Resend). */
-  resendApiKey: process.env.RESEND_API_KEY?.trim() || '',
-  alertEmailFrom: process.env.ALERT_EMAIL_FROM?.trim() || 'alertes@securitec.app',
+  /** Récapitulatif quotidien et alertes par serveur SMTP. */
+  smtpHost: process.env.SMTP_HOST?.trim() || '',
+  smtpPort: Number(process.env.SMTP_PORT || 587),
+  smtpSecure: process.env.SMTP_SECURE?.trim().toLowerCase() === 'true',
+  smtpUser: process.env.SMTP_USER?.trim() || '',
+  smtpPassword: process.env.SMTP_PASSWORD?.trim() || '',
+  alertEmailFrom: process.env.ALERT_EMAIL_FROM?.trim() || process.env.SMTP_USER?.trim() || 'alertes@securitec.app',
   /** Destinataire des rejets d'importation (équipe de développement ARIA). */
   alertDevEmail: process.env.ALERT_DEV_EMAIL?.trim() || '',
   alertDevPhone: process.env.ALERT_DEV_PHONE?.trim() || ''

@@ -155,7 +155,21 @@ sheetsRouter.get('/', sheetsGate, async (req, res) => {
 sheetsRouter.get('/google-sheets/tabs', sheetsGate, async (req, res) => {
   const spreadsheetId = parseSpreadsheetId(req.query.url)
   const tabs = await listSpreadsheetTabs(spreadsheetId)
-  res.json({ spreadsheetId, tabs })
+  const postId = typeof req.query.postId === 'string' ? req.query.postId : ''
+  if (!postId) return res.json({ spreadsheetId, tabs, existingCount: 0 })
+  if (!UUID.test(postId)) throw new HttpError(400, 'Le poste de garde est invalide.')
+  const post = await prisma.post.findFirst({ where: { id: postId, active: true }, select: { id: true, siteId: true } })
+  if (!post) throw new HttpError(404, 'Poste introuvable ou désactivé.')
+  assertSiteScope(req.access, post.siteId)
+
+  // Exclut les feuilles déjà présentes et les onglets importés dans une feuille renommée ou archivée.
+  const [sheets, importedRows] = await Promise.all([
+    prisma.postSheet.findMany({ where: { postId }, select: { name: true } }),
+    prisma.sheetRow.findMany({ where: { sheet: { postId }, sourceSheetName: { not: null } }, select: { sourceSheetName: true }, distinct: ['sourceSheetName'] }),
+  ])
+  const existingNames = new Set([...sheets.map((sheet) => sheet.name), ...importedRows.map((row) => row.sourceSheetName)].map(normalizeLabel).filter(Boolean))
+  const newTabs = tabs.filter((tab) => !existingNames.has(normalizeLabel(tab.title)))
+  res.json({ spreadsheetId, tabs: newTabs, existingCount: tabs.length - newTabs.length })
 })
 
 sheetsRouter.get('/:id', sheetsGate, async (req, res) => {
@@ -187,23 +201,32 @@ sheetsRouter.put('/:id', design, async (req, res) => {
   const existingIds = new Set(current.columns.map((column) => column.id))
   const keptIds = columns.filter((column) => column.id && existingIds.has(column.id)).map((column) => column.id)
 
+  const updatedColumns = columns.filter((column) => column.id && existingIds.has(column.id))
+  const newColumns = columns.filter((column) => !column.id || !existingIds.has(column.id))
+
   await prisma
-    .$transaction([
-      prisma.postSheet.update({
+    .$transaction(async (tx) => {
+      await tx.postSheet.update({
         where: { id: current.id },
         data: {
           name,
           // Droits de la feuille : une valeur absente laisse le réglage actuel.
           ...Object.fromEntries(['allowCreate', 'allowUpdate', 'allowDelete'].filter((key) => typeof req.body?.[key] === 'boolean').map((key) => [key, req.body[key]])),
         },
-      }),
-      prisma.sheetColumn.deleteMany({ where: { sheetId: current.id, id: { notIn: keptIds } } }),
-      ...columns.map((column) =>
-        column.id && existingIds.has(column.id)
-          ? prisma.sheetColumn.update({ where: { id: column.id }, data: { label: column.label, type: column.type, action: column.action, allowUpload: column.allowUpload, allowPhoto: column.allowPhoto, required: column.required, options: column.options, position: column.position } })
-          : prisma.sheetColumn.create({ data: { sheetId: current.id, label: column.label, type: column.type, action: column.action, allowUpload: column.allowUpload, allowPhoto: column.allowPhoto, required: column.required, options: column.options, position: column.position } }),
-      ),
-    ])
+      })
+      await tx.sheetColumn.deleteMany({ where: { sheetId: current.id, id: { notIn: keptIds } } })
+      for (const column of updatedColumns) {
+        await tx.sheetColumn.update({
+          where: { id: column.id },
+          data: { label: column.label, type: column.type, action: column.action, allowUpload: column.allowUpload, allowPhoto: column.allowPhoto, required: column.required, options: column.options, position: column.position },
+        })
+      }
+      if (newColumns.length > 0) {
+        await tx.sheetColumn.createMany({
+          data: newColumns.map((column) => ({ sheetId: current.id, label: column.label, type: column.type, action: column.action, allowUpload: column.allowUpload, allowPhoto: column.allowPhoto, required: column.required, options: column.options, position: column.position })),
+        })
+      }
+    }, { maxWait: 10000, timeout: 30000 })
     .catch(duplicateName)
   res.json({ sheet: sheetDto(await findSheet(req.access, current.id, 'structure')) })
 })
@@ -566,18 +589,19 @@ sheetsRouter.post('/:id/import/google-sheets', sheetsGate, async (req, res) => {
         continue
       }
       seen.add(key)
-      toCreate.push(values)
+      toCreate.push({ values, sourceRowIndex: header.index + index + 2 })
       imported += 1
     }
 
     if (toCreate.length > 0) {
       await prisma.sheetRow.createMany({
-        data: toCreate.map((values) => ({
+        data: toCreate.map(({ values, sourceRowIndex }) => ({
           sheetId: sheet.id,
           values,
           createdBy: req.access.id,
           sourceSheetName: title.slice(0, 160),
           sourceSheetGid: tab.gid === undefined || tab.gid === null ? null : String(tab.gid).slice(0, 40),
+          sourceRowIndex,
         })),
       })
     }
@@ -696,11 +720,21 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
     .map((tab) => (typeof tab?.title === 'string' ? tab.title : ''))
     .filter((title, index, titles) => title && titles.indexOf(title) === index)
 
+  const [existingSheets, previouslyImportedRows] = await Promise.all([
+    prisma.postSheet.findMany({ where: { postId: post.id }, select: { name: true } }),
+    prisma.sheetRow.findMany({ where: { sheet: { postId: post.id }, sourceSheetName: { not: null } }, select: { sourceSheetName: true }, distinct: ['sourceSheetName'] }),
+  ])
+  const existingNames = new Set([...existingSheets.map((sheet) => sheet.name), ...previouslyImportedRows.map((row) => row.sourceSheetName)].map(normalizeLabel).filter(Boolean))
   const results = []
   for (const title of requested) {
     const tab = byTitle.get(title)
     if (!tab) {
       results.push({ title, gid: undefined, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: "Cet onglet n'existe plus dans le document." })
+      continue
+    }
+
+    if (existingNames.has(normalizeLabel(title))) {
+      results.push({ title, gid: tab.gid, status: 'error', imported: 0, ignored: 0, rejected: 0, total: 0, message: 'Cette feuille existe déjà dans ce poste et ne sera pas importée à nouveau.' })
       continue
     }
 
@@ -735,7 +769,9 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
 
     const labels = []
     const usedLabels = new Set()
-    for (let index = 0; index < Math.min(headerRow.length, MAX_COLUMNS); index += 1) {
+    // Ignore les colonnes vides en fin de ligne d'en-tête (padding de l'export Google Sheets).
+    const headerWidth = headerRow.reduce((last, cell, index) => (String(cell ?? '').trim() ? index + 1 : last), 0)
+    for (let index = 0; index < Math.min(headerWidth, MAX_COLUMNS); index += 1) {
       let label = cleanText(headerRow[index], 120) || `Colonne ${index + 1}`
       const base = label
       let suffix = 2
@@ -765,13 +801,15 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
     })
 
     const last = await prisma.postSheet.aggregate({ where: { postId: post.id }, _max: { position: true } })
-    const sheet = await prisma.postSheet.create({
-      data: { postId: post.id, name: title.slice(0, 160), position: (last._max.position ?? -1) + 1 },
-    })
-
-    const createdColumns = await prisma.$transaction(inferred.map((column) => prisma.sheetColumn.create({
-      data: { sheetId: sheet.id, ...column },
-    })))
+    const { sheet, createdColumns } = await prisma.$transaction(async (tx) => {
+      const sheet = await tx.postSheet.create({
+        data: { postId: post.id, name: title.slice(0, 160), position: (last._max.position ?? -1) + 1 },
+      })
+      const createdColumns = await tx.sheetColumn.createManyAndReturn({
+        data: inferred.map((column) => ({ sheetId: sheet.id, ...column })),
+      })
+      return { sheet, createdColumns: createdColumns.sort((left, right) => left.position - right.position) }
+    }, { maxWait: 10000, timeout: 30000 })
 
     let imported = 0
     let ignored = dataRows.length - limited.length
@@ -823,18 +861,19 @@ sheetsRouter.post('/google-sheets/import-create', sheetsGate, async (req, res) =
         continue
       }
       seen.add(key)
-      toCreate.push(values)
+      toCreate.push({ values, sourceRowIndex: headerIndex + rowIndex + 2 })
       imported += 1
     }
 
     if (toCreate.length > 0) {
       await prisma.sheetRow.createMany({
-        data: toCreate.map((values) => ({
+        data: toCreate.map(({ values, sourceRowIndex }) => ({
           sheetId: sheet.id,
           values,
           createdBy: req.access.id,
           sourceSheetName: title.slice(0, 160),
           sourceSheetGid: tab.gid === undefined || tab.gid === null ? null : String(tab.gid).slice(0, 40),
+          sourceRowIndex,
         })),
       })
     }

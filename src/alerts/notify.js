@@ -1,20 +1,32 @@
+import nodemailer from 'nodemailer'
 import { env } from '../config/env.js'
 import { prisma } from '../config/prisma.js'
-import { CHANNELS, DELIVERY_STATUSES, RULE_BY_KEY, SEVERITIES, loadEffectiveSettings, loadGlobalSettings } from './config.js'
+import { CHANNELS, DELIVERY_STATUSES, RULE_BY_KEY, SEVERITIES, loadEffectiveSettings } from './config.js'
+import { publishNotificationRefresh } from '../notifications/sse.js'
 
 /**
- * Envoi des alertes : Dashboard, WhatsApp Business Cloud (principal), SMS Twilio (secours) et Resend (e-mail).
+ * Envoi des alertes : Dashboard, WhatsApp Business Cloud (principal), SMS Twilio (secours) et SMTP (e-mail).
  * En mode simulation, rien n'est transmis à l'extérieur : chaque intention d'envoi est journalisée « SIMULE ».
  * Chaque message est tracé dans NotificationLog (canal, destinataire, statut, horodatage).
  */
 
 const LINK_PATH = (alert) => `${env.appUrl}/sites/${alert.siteId}/alertes?alert=${alert.id}`
 const clean = (value, max = 600) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
+const MADAGASCAR_UTC_OFFSET_HOURS = 3
+
+/** Madagascar reste à UTC+3 sans changement saisonnier ; le serveur peut, lui, être en UTC. */
+function madagascarLocalDate(date) {
+  return new Date(date.getTime() + MADAGASCAR_UTC_OFFSET_HOURS * 60 * 60 * 1000)
+}
+
+function madagascarDateTimeToUtc(year, monthIndex, day, hour) {
+  return new Date(Date.UTC(year, monthIndex, day, hour - MADAGASCAR_UTC_OFFSET_HOURS))
+}
 
 export const ruleLabel = (rule) => RULE_BY_KEY.get(rule)?.label ?? rule
 
 function formatDate(date) {
-  return new Date(date).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Paris' })
+  return new Date(date).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Indian/Antananarivo' })
 }
 
 /** Message court destiné à WhatsApp / SMS. */
@@ -51,7 +63,7 @@ export function buildEmail(alert, settings, { escalation = false } = {}) {
 
 /** Pendant la nuit, les alertes critiques partent uniquement par SMS. */
 export function isNight(date, settings) {
-  const hour = Number(new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', hour12: false, timeZone: 'Europe/Paris' }).format(date))
+  const hour = madagascarLocalDate(date).getUTCHours()
   const { nightStartHour, nightEndHour } = settings
   return nightStartHour <= nightEndHour ? hour >= nightStartHour && hour < nightEndHour : hour >= nightStartHour || hour < nightEndHour
 }
@@ -71,14 +83,14 @@ export async function resolveRecipients(alert, settings, kinds) {
     const selected = byIds(settings.supervisorIds)
     const supervisors = selected.length > 0 ? selected : byProfile(2)
     for (const user of supervisors.length > 0 ? supervisors : byProfile(3)) {
-      recipients.push({ kind: 'SUPERVISEUR', name: user.name, email: user.details?.email ?? '', phone: user.details?.phone ?? '' })
+      recipients.push({ kind: 'SUPERVISEUR', userId: user.id, name: user.name, email: user.details?.email ?? '', phone: user.details?.phone ?? '' })
     }
   }
   if (wanted.has('RESPONSABLE_SECURITE')) {
     const selected = byIds(settings.securityManagerIds)
     const managers = selected.length > 0 ? selected : byProfile(3)
     for (const user of managers) {
-      recipients.push({ kind: 'RESPONSABLE_SECURITE', name: user.name, email: user.details?.email ?? '', phone: user.details?.phone ?? '' })
+      recipients.push({ kind: 'RESPONSABLE_SECURITE', userId: user.id, name: user.name, email: user.details?.email ?? '', phone: user.details?.phone ?? '' })
     }
   }
   if (wanted.has('DEVELOPPEMENT')) {
@@ -88,7 +100,7 @@ export async function resolveRecipients(alert, settings, kinds) {
   // Un même compte ne reçoit qu'une fois le message (s'il est à la fois superviseur et responsable).
   const seen = new Set()
   return recipients.filter((recipient) => {
-    const key = `${recipient.kind}:${recipient.name}`
+    const key = recipient.userId ? `USER:${recipient.userId}` : `${recipient.kind}:${recipient.name}`
     if (seen.has(key)) return false
     seen.add(key)
     return true
@@ -139,21 +151,35 @@ async function sendSms(address, message) {
 }
 
 async function sendEmail(address, subject, text, html) {
-  if (!env.resendApiKey) return { status: 'NON_CONFIGURE', error: 'L’envoi d’e-mail n’est pas configuré (RESEND_API_KEY).' }
+  if (!env.smtpHost || !env.smtpUser || !env.smtpPassword) {
+    return { status: 'NON_CONFIGURE', error: 'L’envoi SMTP n’est pas configuré (SMTP_HOST, SMTP_USER, SMTP_PASSWORD).' }
+  }
   if (!address) return { status: 'NON_CONFIGURE', error: 'Aucune adresse e-mail pour ce destinataire.' }
-  const payload = await postJson('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${env.resendApiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from: env.alertEmailFrom, to: [address], subject, text, html }),
+  const transporter = nodemailer.createTransport({
+    host: env.smtpHost,
+    port: env.smtpPort,
+    secure: env.smtpSecure,
+    requireTLS: !env.smtpSecure,
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 20_000,
+    auth: { user: env.smtpUser, pass: env.smtpPassword },
   })
-  return { status: 'ENVOYE', ref: payload?.id ?? null }
+  const result = await transporter.sendMail({
+    from: env.alertEmailFrom || env.smtpUser,
+    to: address,
+    subject,
+    text,
+    html,
+  })
+  return { status: 'ENVOYE', ref: result.messageId ?? null }
 }
 
 /**
  * Crée la trace Dashboard et tente les envois externes pour une alerte.
  * Renvoie les notifications créées et le nombre d'envois réellement tentés.
  */
-export async function notifyAlert(alert, settings, { escalation = false, kinds } = {}) {
+export async function notifyAlert(alert, settings, { escalation = false, kinds, dashboardOnly = false } = {}) {
   const rule = RULE_BY_KEY.get(alert.rule)
   const targetKinds = kinds ?? (escalation ? ['SUPERVISEUR', 'RESPONSABLE_SECURITE'] : rule?.recipients ?? ['SUPERVISEUR'])
   const message = buildMessage(alert, settings, { escalation })
@@ -187,39 +213,55 @@ export async function notifyAlert(alert, settings, { escalation = false, kinds }
   // Dashboard : toute alerte y figure, même en simulation.
   await record('DASHBOARD', { kind: targetKinds[0] ?? 'SUPERVISEUR', name: 'Dashboard SECURITEC', email: '', phone: '' }, { status: 'LIVRE' })
 
-  for (const recipient of recipients) {
-    if (settings.simulationMode) {
-      for (const channel of ['WHATSAPP', 'SMS', 'EMAIL']) {
-        if (!settings.channels[channel]) continue
-        await record(channel, recipient, { status: 'SIMULE', error: 'Mode simulation : aucun message envoyé.' })
+  if (!dashboardOnly) {
+    for (const recipient of recipients) {
+      if (settings.simulationMode) {
+        for (const channel of ['WHATSAPP', 'SMS', 'EMAIL']) {
+          if (!settings.channels[channel]) continue
+          await record(channel, recipient, { status: 'SIMULE', error: 'Mode simulation : aucun message envoyé.' })
+        }
+        continue
       }
-      continue
-    }
 
-    if (night && alert.severity === 'CRITIQUE') {
-      // La nuit, seules les alertes critiques sortent, et uniquement par SMS.
-      if (settings.channels.SMS && recipient.phone) {
+      if (night && alert.severity === 'CRITIQUE') {
+        // La nuit, seules les alertes critiques sortent, et uniquement par SMS.
+        if (settings.channels.SMS && recipient.phone) {
+          const result = await sendSms(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
+          await record('SMS', recipient, result)
+        }
+        continue
+      }
+
+      let whatsappSent = false
+      if (settings.channels.WHATSAPP && recipient.phone) {
+        const result = await sendWhatsApp(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
+        await record('WHATSAPP', recipient, result)
+        whatsappSent = result.status === 'ENVOYE' || result.status === 'EN_ATTENTE'
+      }
+      // Secours immédiat si WhatsApp est indisponible ou échoue ; sinon le traitement différé bascule après le délai.
+      if (!whatsappSent && settings.channels.SMS && recipient.phone) {
         const result = await sendSms(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
         await record('SMS', recipient, result)
       }
-      continue
+      if (settings.channels.EMAIL && recipient.email && (alert.severity === 'CRITIQUE' || alert.severity === 'MAJEUR')) {
+        const result = await sendEmail(recipient.email, email.subject, email.text, email.html).catch((error) => ({ status: 'ECHEC', error: error.message }))
+        await record('EMAIL', recipient, result)
+      }
     }
+  }
 
-    let whatsappSent = false
-    if (settings.channels.WHATSAPP && recipient.phone) {
-      const result = await sendWhatsApp(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
-      await record('WHATSAPP', recipient, result)
-      whatsappSent = result.status === 'ENVOYE' || result.status === 'EN_ATTENTE'
-    }
-    // Secours immédiat si WhatsApp est indisponible ou échoue ; sinon le traitement différé bascule après le délai.
-    if (!whatsappSent && settings.channels.SMS && recipient.phone) {
-      const result = await sendSms(recipient.phone, message).catch((error) => ({ status: 'ECHEC', error: error.message }))
-      await record('SMS', recipient, result)
-    }
-    if (settings.channels.EMAIL && recipient.email && (alert.severity === 'CRITIQUE' || alert.severity === 'MAJEUR')) {
-      const result = await sendEmail(recipient.email, email.subject, email.text, email.html).catch((error) => ({ status: 'ECHEC', error: error.message }))
-      await record('EMAIL', recipient, result)
-    }
+  const internalRecipients = [...new Map(recipients.filter((recipient) => recipient.userId).map((recipient) => [recipient.userId, recipient])).values()]
+  if (internalRecipients.length > 0) {
+    await prisma.notification.createMany({
+      data: internalRecipients.map((recipient) => ({
+        userId: recipient.userId,
+        type: escalation ? 'ALERT_ESCALATION' : 'ALERT',
+        title: escalation ? 'Relance d’alerte' : `[${SEVERITIES[alert.severity] ?? alert.severity}] ${ruleLabel(alert.rule)}`,
+        body: `${alert.site?.name ?? 'Site'}${alert.post?.name ? ` · ${alert.post.name}` : ''}\n${clean(alert.title, 180)}\n${clean(alert.description, 320)}`,
+        alertId: alert.id,
+      })),
+    })
+    publishNotificationRefresh(internalRecipients.map((recipient) => recipient.userId))
   }
 
   await prisma.$transaction([
@@ -228,7 +270,9 @@ export async function notifyAlert(alert, settings, { escalation = false, kinds }
       data: {
         alertId: alert.id,
         type: escalation ? 'ESCALADE' : 'NOTIFICATION',
-        message: settings.simulationMode
+        message: dashboardOnly
+          ? `Alerte visible dans le Dashboard : ${recipients.length} destinataire(s), envoi externe retenu par l’anti-spam.`
+          : settings.simulationMode
           ? `Mode simulation : ${recipients.length} destinataire(s) ciblé(s), aucun message envoyé.`
           : `${recipients.length} destinataire(s) ciblé(s) (WhatsApp, SMS de secours et e-mail selon la configuration).`,
       },
@@ -286,26 +330,29 @@ export async function processPendingDeliveries() {
 }
 
 function nightWindow(settings, now = new Date()) {
-  const end = new Date(now)
-  end.setHours(settings.dailyEmailHour, 0, 0, 0)
-  if (end > now) end.setDate(end.getDate() - 1)
-  const start = new Date(end)
-  start.setDate(start.getDate() - 1)
-  start.setHours(settings.nightStartHour, 0, 0, 0)
+  const localNow = madagascarLocalDate(now)
+  const endLocalDay = new Date(Date.UTC(localNow.getUTCFullYear(), localNow.getUTCMonth(), localNow.getUTCDate()))
+  let end = madagascarDateTimeToUtc(endLocalDay.getUTCFullYear(), endLocalDay.getUTCMonth(), endLocalDay.getUTCDate(), settings.dailyEmailHour)
+  if (end > now) {
+    endLocalDay.setUTCDate(endLocalDay.getUTCDate() - 1)
+    end = madagascarDateTimeToUtc(endLocalDay.getUTCFullYear(), endLocalDay.getUTCMonth(), endLocalDay.getUTCDate(), settings.dailyEmailHour)
+  }
+  const startLocalDay = new Date(endLocalDay)
+  startLocalDay.setUTCDate(startLocalDay.getUTCDate() - 1)
+  const start = madagascarDateTimeToUtc(startLocalDay.getUTCFullYear(), startLocalDay.getUTCMonth(), startLocalDay.getUTCDate(), settings.nightStartHour)
   return { start, end }
 }
 
 /** Récapitulatif quotidien à l'heure configurée (07:00 par défaut) : anomalies de la nuit par site. */
 export async function sendDailySummaries() {
-  const global = await loadGlobalSettings()
-  if (!global.dailyEmailEnabled) return 0
   const now = new Date()
-  if (now.getHours() < global.dailyEmailHour) return 0
-  const dayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  const localNow = madagascarLocalDate(now)
+  const dayKey = `${localNow.getUTCFullYear()}-${String(localNow.getUTCMonth() + 1).padStart(2, '0')}-${String(localNow.getUTCDate()).padStart(2, '0')}`
   const sites = await prisma.site.findMany({ where: { active: true }, select: { id: true, name: true } })
   let sent = 0
   for (const site of sites) {
     const settings = await loadEffectiveSettings(site.id)
+    if (!settings.dailyEmailEnabled || localNow.getUTCHours() < settings.dailyEmailHour) continue
     const { start, end } = nightWindow(settings, now)
     const alerts = await prisma.alert.findMany({
       where: { siteId: site.id, detectedAt: { gte: start, lte: end } },
@@ -316,10 +363,7 @@ export async function sendDailySummaries() {
     const dedupeKey = `daily:${site.id}:${dayKey}`
     if (await prisma.notificationLog.findFirst({ where: { dedupeKey: { startsWith: dedupeKey } }, select: { id: true } })) continue
 
-    const recipients = await prisma.user.findMany({
-      where: { active: true, profile: { in: [1, 3] }, details: { isNot: null } },
-      select: { id: true, name: true, details: { select: { email: true } } },
-    })
+    const recipients = [...new Set(settings.dailyEmailRecipients.map((address) => address.trim().toLowerCase()).filter(Boolean))]
     const lines = alerts.map((alert) => `- [${SEVERITIES[alert.severity]}] ${ruleLabel(alert.rule)} · ${alert.post?.name ?? 'site'} · ${formatDate(alert.detectedAt)} · ${alert.title} (${alert.status === 'RESOLUE' ? 'traitée' : alert.status === 'PRISE_EN_CHARGE' ? 'en cours' : 'en attente'})`)
     const body = [
       `Récapitulatif des anomalies détectées entre ${formatDate(start)} et ${formatDate(end)} — ${site.name}.`,
@@ -330,8 +374,8 @@ export async function sendDailySummaries() {
       `Dashboard : ${env.appUrl}/sites/${site.id}/alertes`,
     ].join('\n')
     const critical = alerts.filter((alert) => alert.severity === 'CRITIQUE').length
-    for (const recipient of recipients) {
-      const address = recipient.details?.email ?? ''
+    for (const [index, address] of recipients.entries()) {
+      const recipientName = address
       const result = settings.simulationMode
         ? { status: 'SIMULE', error: 'Mode simulation : récapitulatif non envoyé.' }
         : await sendEmail(address, `[SECURITEC] Récapitulatif nuit — ${site.name} (${alerts.length} anomalie(s), ${critical} critique(s))`, body, `<pre style="font-family:Arial,sans-serif;white-space:pre-wrap">${body.replace(/[<>&]/g, (char) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[char]))}</pre>`).catch((error) => ({ status: 'ECHEC', error: error.message }))
@@ -339,14 +383,14 @@ export async function sendDailySummaries() {
         data: {
           channel: 'EMAIL',
           recipientKind: 'RECAPITULATIF',
-          recipientName: recipient.name,
+          recipientName,
           recipientAddress: address,
           status: result.status,
           simulated: settings.simulationMode,
           providerRef: result.ref ?? null,
           error: result.error ?? null,
           payload: body,
-          dedupeKey: `${dedupeKey}:${recipient.id}`,
+          dedupeKey: `${dedupeKey}:${index}`,
           sentAt: result.status === 'ENVOYE' ? new Date() : null,
           deliveredAt: result.status === 'ENVOYE' ? new Date() : null,
         },
@@ -356,7 +400,7 @@ export async function sendDailySummaries() {
     // Aucun destinataire configuré : on garde tout de même une trace du récapitulatif.
     if (recipients.length === 0) {
       await prisma.notificationLog.create({
-        data: { channel: 'EMAIL', recipientKind: 'RECAPITULATIF', recipientName: 'Aucun destinataire', recipientAddress: '', status: 'NON_CONFIGURE', error: 'Aucun responsable SECURITEC avec adresse e-mail.', payload: body, dedupeKey },
+        data: { channel: 'EMAIL', recipientKind: 'RECAPITULATIF', recipientName: 'Aucun destinataire', recipientAddress: '', status: 'NON_CONFIGURE', error: 'Aucune adresse e-mail configurée pour ce site.', payload: body, dedupeKey },
       })
     }
   }

@@ -26,6 +26,8 @@ const SEVERITY_ORDER = { CRITIQUE: 0, MAJEUR: 1, MINEUR: 2, INFO: 3 }
 const MAX_REPORT_DAYS = 366
 const MAX_REPORT_EVENTS = 3000
 const MAX_REJECTIONS = 200
+/** Lignes récentes lues pour la synthèse : largement plus que les 50 événements affichés. */
+const OVERVIEW_RECENT_ROWS = 200
 
 const dateOrNull = (value) => {
   if (typeof value !== 'string' || !value.trim()) return null
@@ -51,43 +53,75 @@ function parseLocalDay(value) {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
+const SITE_SELECT = { id: true, name: true, type: true, address: true }
+
 /** Site demandé, contrôlé avec le périmètre du compte : un administrateur choisit, les autres restent sur leur site. */
-async function findDashboardSite(access, rawId) {
+function resolveSiteId(access, rawId) {
   const id = typeof rawId === 'string' && UUID.test(rawId) ? rawId : access.siteId
   if (!id || !UUID.test(id)) throw new HttpError(400, 'Indiquez le site du tableau de bord.')
   if (access.profile !== 1 && id !== access.siteId) throw new HttpError(403, 'Vous ne pouvez consulter que le tableau de bord de votre site.')
-  const site = await prisma.site.findFirst({ where: { id, active: true }, select: { id: true, name: true, type: true, address: true } })
+  return id
+}
+
+async function findDashboardSite(access, rawId) {
+  const site = await prisma.site.findFirst({ where: { id: resolveSiteId(access, rawId), active: true }, select: SITE_SELECT })
   if (!site) throw new HttpError(404, 'Site introuvable ou inactif.')
   return site
 }
 
-/** Toutes les lignes du site, avec la feuille, le poste et l'auteur nécessaires à l'analyse. */
-function loadSiteRows(siteId) {
-  return prisma.sheetRow.findMany({
-    where: { sheet: { post: { siteId } } },
-    include: {
-      author: { select: { id: true, name: true } },
-      sheet: {
-        select: {
-          id: true,
-          name: true,
-          post: { select: { id: true, name: true, siteId: true } },
-          columns: { orderBy: { position: 'asc' }, select: { id: true, label: true, type: true, position: true } },
-        },
-      },
-    },
-  })
+const ROW_SELECT = {
+  id: true,
+  sheetId: true,
+  values: true,
+  sourceSheetName: true,
+  sourceRowIndex: true,
+  createdBy: true,
+  createdAt: true,
+  updatedAt: true,
+  author: { select: { id: true, name: true } },
+}
+
+/**
+ * Lignes du site bornées à une fenêtre, pour ne pas relire tout l'historique à chaque appel :
+ * - `since` : toutes les lignes créées depuis cette date (le jour en cours pour le tableau de bord) ;
+ * - `recent` : les N lignes les plus récentes, quel que soit leur âge (fil d'activité).
+ * Sans fenêtre, l'historique complet est chargé (rapports). Les deux lectures bornées exploitent
+ * l'index (sheetId, createdAt) de la table sheet_row.
+ */
+async function loadSiteRows(siteId, { since = null, recent = 0 } = {}) {
+  const where = { sheet: { post: { siteId } } }
+  if (!since && recent <= 0) return prisma.sheetRow.findMany({ where, select: ROW_SELECT })
+
+  const requests = []
+  if (since) {
+    requests.push(
+      prisma.sheetRow.findMany({
+        where: { ...where, createdAt: { gte: since } },
+        orderBy: { createdAt: 'desc' },
+        select: ROW_SELECT,
+      }),
+    )
+  }
+  if (recent > 0) {
+    requests.push(prisma.sheetRow.findMany({ where, orderBy: { createdAt: 'desc' }, take: recent, select: ROW_SELECT }))
+  }
+  const byId = new Map()
+  for (const rows of await Promise.all(requests)) {
+    for (const row of rows) if (!byId.has(row.id)) byId.set(row.id, row)
+  }
+  return [...byId.values()]
 }
 
 /**
  * Crée les anomalies manquantes à partir des cahiers d'anomalies, sans jamais écraser
  * le travail du superviseur (statut, responsable, gravité corrigée, commentaires).
+ * `existing` : anomalies déjà chargées pour le site, pour éviter une lecture de plus.
+ * Renvoie true dès qu'une écriture a eu lieu (la liste des anomalies doit alors être relue).
  */
-async function syncAnomalies(siteId, rows) {
-  const candidates = rows.filter((row) => isAnomalySheet(row.sheet))
-  if (candidates.length === 0) return
+async function syncAnomalies(rows, existing) {
+  const candidates = rows.filter((row) => row.sheet && isAnomalySheet(row.sheet))
+  if (candidates.length === 0) return false
 
-  const existing = await prisma.anomaly.findMany({ where: { siteId }, select: { id: true, rowId: true, status: true, responsibleId: true } })
   const byRow = new Map(existing.filter((entry) => entry.rowId).map((entry) => [entry.rowId, entry]))
   const toCreate = []
   const toRefresh = []
@@ -99,6 +133,9 @@ async function syncAnomalies(siteId, rows) {
       toCreate.push({ ...data, rowId: row.id })
       continue
     }
+    // Les lignes historiques sont relues pour les rapports, mais ne provoquent une écriture
+    // que si leur source a réellement changé depuis la dernière synchronisation.
+    if (row.updatedAt <= found.updatedAt) continue
     // Le contenu source reste synchronisé ; une gravité corrigée à la main et le suivi sont conservés.
     toRefresh.push({
       id: found.id,
@@ -114,7 +151,11 @@ async function syncAnomalies(siteId, rows) {
   }
 
   if (toCreate.length > 0) await prisma.anomaly.createMany({ data: toCreate, skipDuplicates: true })
-  for (const entry of toRefresh) await prisma.anomaly.update({ where: { id: entry.id }, data: entry.data })
+  for (let index = 0; index < toRefresh.length; index += 50) {
+    const batch = toRefresh.slice(index, index + 50)
+    await prisma.$transaction(batch.map((entry) => prisma.anomaly.update({ where: { id: entry.id }, data: entry.data })))
+  }
+  return toCreate.length > 0 || toRefresh.length > 0
 }
 
 const commentDto = (comment) => ({
@@ -162,6 +203,15 @@ const anomalyInclude = {
   _count: { select: { comments: true } },
 }
 
+const dashboardAnomalyInclude = {
+  post: { select: { id: true, name: true } },
+  sheet: { select: { id: true, name: true } },
+  responsible: { select: { id: true, name: true } },
+  acknowledgedBy: { select: { name: true } },
+  closedBy: { select: { name: true } },
+  _count: { select: { comments: true } },
+}
+
 function sortAnomalies(list) {
   return [...list].sort(
     (a, b) =>
@@ -180,6 +230,18 @@ function averageHandlingMinutes(anomalies) {
 
 /** Postes et statuts de couverture : rouge = anomalie critique, orange = anomalie ouverte ou poste non couvert, vert sinon. */
 function postOverview({ posts, events, shifts, anomalies, dayFrom, dayTo, now }) {
+  const eventsByPost = new Map()
+  for (const event of events) {
+    const list = eventsByPost.get(event.postId) ?? []
+    list.push(event)
+    eventsByPost.set(event.postId, list)
+  }
+  const anomaliesByPost = new Map()
+  for (const anomaly of anomalies) {
+    const list = anomaliesByPost.get(anomaly.postId) ?? []
+    list.push(anomaly)
+    anomaliesByPost.set(anomaly.postId, list)
+  }
   const activePostIds = new Set(
     shifts
       .filter((shift) => shift.postId && shift.startsAt <= now && shift.endsAt >= now)
@@ -190,8 +252,8 @@ function postOverview({ posts, events, shifts, anomalies, dayFrom, dayTo, now })
   )
 
   return posts.map((post) => {
-    const postEvents = events.filter((event) => event.postId === post.id)
-    const postAnomalies = anomalies.filter((anomaly) => anomaly.postId === post.id)
+    const postEvents = eventsByPost.get(post.id) ?? []
+    const postAnomalies = anomaliesByPost.get(post.id) ?? []
     const open = postAnomalies.filter((anomaly) => anomaly.status !== 'RESOLUE')
     const critical = open.filter((anomaly) => anomaly.severity === 'CRITIQUE')
     const roundsToday = postEvents.filter((event) => event.type === 'RONDE' && new Date(event.occurredAt) >= dayFrom && new Date(event.occurredAt) < dayTo).length
@@ -219,27 +281,19 @@ function postOverview({ posts, events, shifts, anomalies, dayFrom, dayTo, now })
   })
 }
 
-const rejectionDto = (rejection) => ({
-  id: rejection.id,
-  siteId: rejection.siteId,
-  postId: rejection.postId,
-  postName: rejection.post?.name ?? null,
-  sheetId: rejection.sheetId,
-  sheetName: rejection.sheet?.name ?? rejection.sheetName,
-  sourceSheetName: rejection.sourceSheetName,
-  sourceRowIndex: rejection.sourceRowIndex,
-  rawData: rejection.rawData ?? {},
-  reason: rejection.reason,
-  importedBy: rejection.importedBy?.name ?? null,
-  importedAt: rejection.importedAt.toISOString(),
-})
-
-/** Données communes au tableau de bord et aux rapports : site, postes, lignes, événements, anomalies, rejets. */
-async function buildSiteContext(access, siteId) {
-  const site = await findDashboardSite(access, siteId)
-  const [posts, users, rows, anomaliesBefore, rejections, rejectionTotal] = await Promise.all([
+/**
+ * Données communes au tableau de bord et aux rapports : site, postes, lignes, événements, anomalies, rejets.
+ * `window` borne les lignes lues ; sans fenêtre, tout l'historique est chargé (rapports).
+ */
+async function buildSiteContext(access, rawSiteId, window = {}) {
+  const siteId = resolveSiteId(access, rawSiteId)
+  const anomalyWhere = { siteId }
+  // Chaque aller-retour vers la base distante coûte plusieurs centaines de millisecondes : le site,
+  // les référentiels, les lignes et les anomalies sont donc lus en une seule étape parallèle.
+  const [site, posts, users, sheets, rejectionTotal, shifts, rawRows, initialAnomalies] = await Promise.all([
+    prisma.site.findFirst({ where: { id: siteId, active: true }, select: SITE_SELECT }),
     prisma.post.findMany({
-      where: { siteId: site.id },
+      where: { siteId },
       orderBy: { name: 'asc' },
       select: {
         id: true,
@@ -249,26 +303,35 @@ async function buildSiteContext(access, siteId) {
         _count: { select: { sheets: true } },
       },
     }),
-    prisma.user.findMany({ where: { siteId: site.id, active: true }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
-    loadSiteRows(site.id),
-    prisma.anomaly.findMany({ where: { siteId: site.id }, select: { id: true } }),
-    prisma.importRejection.findMany({
-      where: { siteId: site.id },
-      orderBy: { importedAt: 'desc' },
-      take: MAX_REJECTIONS,
-      include: { post: { select: { name: true } }, sheet: { select: { name: true } }, importedBy: { select: { name: true } } },
+    prisma.user.findMany({ where: { siteId, active: true }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
+    prisma.postSheet.findMany({
+      where: { post: { siteId } },
+      select: {
+        id: true,
+        name: true,
+        post: { select: { id: true, name: true, siteId: true } },
+        columns: { orderBy: { position: 'asc' }, select: { id: true, label: true, type: true, position: true } },
+      },
     }),
-    prisma.importRejection.count({ where: { siteId: site.id } }),
+    prisma.importRejection.count({ where: { siteId } }),
+    prisma.shift.findMany({
+      where: { siteId },
+      select: { id: true, userId: true, postId: true, startsAt: true, endsAt: true },
+    }),
+    loadSiteRows(siteId, window),
+    prisma.anomaly.findMany({ where: anomalyWhere, include: dashboardAnomalyInclude }),
   ])
+    if (!site) throw new HttpError(404, 'Site introuvable ou inactif.')
 
-  await syncAnomalies(site.id, rows)
-
-  const anomalies = await prisma.anomaly.findMany({ where: { siteId: site.id }, include: anomalyInclude })
+  const sheetsById = new Map(sheets.map((sheet) => [sheet.id, sheet]))
+  const rows = rawRows.map((row) => ({ ...row, sheet: sheetsById.get(row.sheetId) })).filter((row) => row.sheet)
+  // Seules les lignes de la fenêtre sont synchronisées ; l'historique complet reste couvert par les
+  // rapports, qui chargent tout l'historique du site. La synchronisation écrit rarement : la liste
+  // des anomalies n'est relue que dans ce cas.
+  const anomalies = (await syncAnomalies(rows, initialAnomalies))
+    ? await prisma.anomaly.findMany({ where: anomalyWhere, include: dashboardAnomalyInclude })
+    : initialAnomalies
   const events = rows.map(toEvent).sort((a, b) => new Date(b.occurredAt) - new Date(a.occurredAt))
-  const shifts = await prisma.shift.findMany({
-    where: { siteId: site.id },
-    select: { id: true, userId: true, postId: true, startsAt: true, endsAt: true },
-  })
 
   return {
     site,
@@ -278,9 +341,7 @@ async function buildSiteContext(access, siteId) {
     events,
     shifts,
     anomalies: sortAnomalies(anomalies),
-    rejections,
     rejectionTotal,
-    anomaliesSynced: anomalies.length > anomaliesBefore.length,
   }
 }
 
@@ -288,10 +349,12 @@ async function buildSiteContext(access, siteId) {
 
 dashboardRouter.get('/overview', async (req, res) => {
   const siteId = typeof req.query.siteId === 'string' ? req.query.siteId : ''
-  const context = await buildSiteContext(req.access, siteId)
   const now = new Date()
   const dayFrom = dayStart(now)
   const dayTo = addDays(dayFrom, 1)
+  // Seules les lignes du jour et les plus récentes sont nécessaires : le tableau de bord ne relit plus
+  // tout l'historique du site à chaque rafraîchissement (toutes les 20 secondes côté navigateur).
+  const context = await buildSiteContext(req.access, siteId, { since: dayFrom, recent: OVERVIEW_RECENT_ROWS })
   const eventsToday = context.events.filter((event) => new Date(event.occurredAt) >= dayFrom && new Date(event.occurredAt) < dayTo)
   const anomalies = context.anomalies
   const open = anomalies.filter((anomaly) => anomaly.status !== 'RESOLUE')
@@ -333,7 +396,6 @@ dashboardRouter.get('/overview', async (req, res) => {
     posts,
     anomalies: anomalies.map(anomalyDto),
     events: context.events.slice(0, 50),
-    rejections: context.rejections.map(rejectionDto),
     rejectionTotal: context.rejectionTotal,
     agents,
     users: context.users,
@@ -545,6 +607,21 @@ dashboardRouter.get('/reports', async (req, res) => {
 })
 
 // ------------------------------------------------------------------------------------------ Rejets d'import
+
+const rejectionDto = (rejection) => ({
+  id: rejection.id,
+  siteId: rejection.siteId,
+  postId: rejection.postId,
+  postName: rejection.post?.name ?? null,
+  sheetId: rejection.sheetId,
+  sheetName: rejection.sheet?.name ?? rejection.sheetName,
+  sourceSheetName: rejection.sourceSheetName,
+  sourceRowIndex: rejection.sourceRowIndex,
+  rawData: rejection.rawData ?? {},
+  reason: rejection.reason,
+  importedBy: rejection.importedBy?.name ?? null,
+  importedAt: rejection.importedAt.toISOString(),
+})
 
 dashboardRouter.get('/rejections', async (req, res) => {
   const site = await findDashboardSite(req.access, typeof req.query.siteId === 'string' ? req.query.siteId : '')

@@ -357,10 +357,13 @@ model Notification {
   body      String       @default("") @db.Text
   reportId  String?      @map("report_id") @db.Uuid
   report    SheetReport? @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  alertId   String?      @map("alert_id") @db.Uuid
+  alert     Alert?       @relation(fields: [alertId], references: [id], onDelete: Cascade)
   readAt    DateTime?    @map("read_at") @db.Timestamptz(6)
   createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@index([userId, readAt, createdAt])
+  @@index([alertId, createdAt])
   @@map("notification")
 }
 
@@ -590,6 +593,7 @@ model Alert {
   lastNotifiedAt   DateTime?       @map("last_notified_at") @db.Timestamptz(6)
   actions          AlertAction[]
   notifications    NotificationLog[]
+  dashboardNotifications Notification[]
   createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -674,6 +678,12 @@ model SiteAlertSettings {
   supervisorIds      Json     @default("[]") @map("supervisor_ids")
   /// Comptes responsables SECURITEC (profil 3) ; vide = tous les responsables du site.
   securityManagerIds Json     @default("[]") @map("security_manager_ids")
+  /// null = hériter du réglage global.
+  dailyEmailEnabled  Boolean? @map("daily_email_enabled")
+  /// null = hériter de l'heure globale.
+  dailyEmailHour     Int?     @map("daily_email_hour")
+  /// Adresses e-mail destinataires du récapitulatif de ce site.
+  dailyEmailRecipients Json  @default("[]") @map("daily_email_recipients")
   /// Heures des rondes attendues (ex. ["08:00", "20:00"]).
   roundTimes         Json     @default("[]") @map("round_times")
   updatedById        String?  @map("updated_by_id") @db.Uuid

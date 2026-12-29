@@ -19,6 +19,7 @@ import {
 } from '../alerts/config.js'
 import { isScanning, lastScan, runAlertScan } from '../alerts/engine.js'
 import { escalatePending, processPendingDeliveries, ruleLabel, sendDailySummaries } from '../alerts/notify.js'
+import { publishNotificationRefresh } from '../notifications/sse.js'
 
 /**
  * Gestion des alertes automatiques (/api/alerts) : liste filtrable, détail, prise en charge,
@@ -320,6 +321,7 @@ alertsRouter.post('/:id/acknowledge', manage, async (req, res) => {
       data: { alertId: current.id, type: 'PRISE_EN_CHARGE', message: `${req.access.name} a pris en charge l’alerte.`, actorId: req.access.id },
     }),
   ])
+  await publishAlertNotifications(current.id)
   res.json({ alert: alertDto(await prisma.alert.findUniqueOrThrow({ where: { id: current.id }, include: alertInclude })) })
 })
 
@@ -341,9 +343,10 @@ alertsRouter.post('/:id/resolve', manage, async (req, res) => {
     }),
     prisma.notificationLog.updateMany({ where: { alertId: current.id, acknowledgedAt: null }, data: { acknowledgedAt: now } }),
     prisma.alertAction.create({
-      data: { alertId: current.id, type: 'RESOLUTION', message: note ? `${req.access.name} a résolu l’alerte : ${note}` : `${req.access.name} a résolu l’alerte.`, actorId: req.access.id },
+      data: { alertId: current.id, type: 'RESOLUTIONS', message: note ? `${req.access.name} a résolu l’alerte : ${note}` : `${req.access.name} a résolu l’alerte.`, actorId: req.access.id },
     }),
   ])
+  await publishAlertNotifications(current.id)
   res.json({ alert: alertDto(await prisma.alert.findUniqueOrThrow({ where: { id: current.id }, include: alertInclude })) })
 })
 
@@ -354,6 +357,7 @@ alertsRouter.post('/:id/comment', manage, async (req, res) => {
   if (message.length > 2000) throw new HttpError(400, 'Le commentaire est trop long (2000 caractères maximum).')
   const action = await addAction(current.id, 'COMMENTAIRE', message, req.access.id)
   res.status(201).json({ action: actionDto(await prisma.alertAction.findUniqueOrThrow({ where: { id: action.id }, include: { actor: { select: { name: true } } } })) })
+  await publishAlertNotifications(current.id)
 })
 
 // ----------------------------------------------------------------------------------- Paramétrage
@@ -361,6 +365,15 @@ alertsRouter.post('/:id/comment', manage, async (req, res) => {
 const parseTimes = (value) => {
   if (!Array.isArray(value)) throw new HttpError(400, 'La liste des heures de ronde est invalide.')
   return [...new Set(value.map((time) => String(time).trim()).filter((time) => /^\d{2}:\d{2}$/.test(time)))].slice(0, 48).sort()
+}
+
+const parseEmailAddresses = (value) => {
+  if (!Array.isArray(value)) throw new HttpError(400, 'La liste des adresses e-mail est invalide.')
+  const addresses = [...new Set(value.map((address) => String(address).trim().toLowerCase()).filter(Boolean))]
+  if (addresses.length > 50 || addresses.some((address) => address.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address))) {
+    throw new HttpError(400, 'Vérifiez les adresses e-mail (50 maximum).')
+  }
+  return addresses
 }
 
 alertsRouter.get('/settings', view, async (req, res) => {
@@ -390,7 +403,10 @@ alertsRouter.get('/settings', view, async (req, res) => {
           securityManagerIds: settings.securityManagerIds,
           roundTimes: settings.roundTimes,
           dailyEmailEnabled: settings.dailyEmailEnabled,
+          inheritedDailyEmailEnabled: settings.inheritedDailyEmailEnabled,
           dailyEmailHour: settings.dailyEmailHour,
+          inheritedDailyEmailHour: settings.inheritedDailyEmailHour,
+          dailyEmailRecipients: settings.dailyEmailRecipients,
           nightStartHour: settings.nightStartHour,
           nightEndHour: settings.nightEndHour,
           whatsappFallbackMinutes: settings.whatsappFallbackMinutes,
@@ -414,7 +430,7 @@ alertsRouter.get('/settings', view, async (req, res) => {
     configured: {
       whatsapp: Boolean(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID),
       sms: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_FROM),
-      email: Boolean(process.env.RESEND_API_KEY),
+      email: Boolean(env.smtpHost && env.smtpUser && env.smtpPassword),
     },
   })
 })
@@ -466,6 +482,15 @@ alertsRouter.put('/settings', configure, async (req, res) => {
   }
   if (body.thresholds) data.thresholds = normalizeThresholds(body.thresholds, current.thresholds)
   if (body.roundTimes !== undefined) data.roundTimes = parseTimes(body.roundTimes)
+  if (body.dailyEmailEnabled === 'inherit') data.dailyEmailEnabled = null
+  else if (typeof body.dailyEmailEnabled === 'boolean') data.dailyEmailEnabled = body.dailyEmailEnabled
+  if (body.dailyEmailHour === 'inherit') data.dailyEmailHour = null
+  else if (body.dailyEmailHour !== undefined) {
+    const hour = Number(body.dailyEmailHour)
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new HttpError(400, 'L’heure du récapitulatif doit être comprise entre 0 et 23.')
+    data.dailyEmailHour = hour
+  }
+  if (body.dailyEmailRecipients !== undefined) data.dailyEmailRecipients = parseEmailAddresses(body.dailyEmailRecipients)
   for (const [key, field] of [['supervisorIds', 'supervisorIds'], ['securityManagerIds', 'securityManagerIds']]) {
     if (body[key] === undefined) continue
     if (!Array.isArray(body[key])) throw new HttpError(400, 'La liste des destinataires est invalide.')
@@ -494,3 +519,8 @@ alertsRouter.post('/scan', configure, async (req, res) => {
   if (tasks.dailySummary) extra.summaries = await sendDailySummaries()
   res.json({ scan: summary, ...extra })
 })
+
+async function publishAlertNotifications(alertId) {
+  const recipients = await prisma.notification.findMany({ where: { alertId }, select: { userId: true }, distinct: ['userId'] })
+  publishNotificationRefresh(recipients.map((recipient) => recipient.userId))
+}
