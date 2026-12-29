@@ -21,6 +21,19 @@ import { googleSheetsSyncRouter, googleSheetsSyncSetupRouter } from './routes/go
 
 export const app = express()
 
+// Journal HTTP : ne pas consigner les corps, en-têtes ni paramètres qui peuvent contenir des secrets.
+app.use((req, res, next) => {
+  const startedAt = Date.now()
+  res.on('finish', () => {
+    const elapsedMs = Date.now() - startedAt
+    const message = `[api] ${new Date().toISOString()} ${req.method} ${req.path} -> ${res.statusCode} (${elapsedMs} ms)`
+    if (res.statusCode >= 500) console.error(message)
+    else if (res.statusCode >= 400) console.warn(message)
+    else console.log(message)
+  })
+  next()
+})
+
 const isLocalDevelopmentOrigin = (origin) => {
   try {
     const url = new URL(origin)
