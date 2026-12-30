@@ -320,6 +320,7 @@ async function saveCandidates({ site, settings, candidates, trigger }) {
     }
 
     await notifyAlert(alert, settings)
+    notified += 1
   }
   return { detected: fresh.length, notified, suppressed }
 }

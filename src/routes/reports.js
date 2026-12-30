@@ -4,6 +4,7 @@ import { requirePermission } from '../middleware/auth.js'
 import { HttpError } from '../middleware/errors.js'
 import { PROFILES } from '../permissions/catalog.js'
 import { findSheet } from './sheets.js'
+import { publishNotificationRefresh } from '../notifications/sse.js'
 
 /**
  * Signalements hiérarchiques depuis une feuille de saisie (/api/reports).
@@ -59,6 +60,7 @@ async function deliver({ sheet, rowId, reporter, toProfile, message, title, body
     },
     select: { id: true },
   })
+  publishNotificationRefresh(recipients.map((user) => user.id))
   return { report, recipients: recipients.map((user) => user.name) }
 }
 
@@ -130,6 +132,7 @@ reportsRouter.post('/:id/escalate', canReport, async (req, res) => {
     parentId: original.id,
   })
   await prisma.notification.updateMany({ where: { reportId: id, userId: access.id, readAt: null }, data: { readAt: new Date() } })
+  publishNotificationRefresh([access.id])
   res.status(201).json({ report, recipients })
 })
 
@@ -254,17 +257,17 @@ reportsRouter.post('/:id/resolve', async (req, res) => {
   }
   const now = new Date()
   const ids = chain.map((entry) => entry.id)
+  const authors = chain.filter((entry) => entry.reporterId !== access.id)
   const context = `Poste « ${report.sheet.post.name} » — feuille « ${report.sheet.name} »`
   await prisma.$transaction([
     prisma.sheetReport.updateMany({ where: { id: { in: ids } }, data: { resolvedAt: now, resolvedById: access.id } }),
     // Les auteurs (hors celui qui traite) apprennent que le problème est traité.
     prisma.notification.createMany({
-      data: chain
-        .filter((entry) => entry.reporterId !== access.id)
-        .map((entry) => ({ userId: entry.reporterId, type: 'REPORT_RESOLVED', title: `${access.name} a traité votre signalement`, body: `${context}\n${entry.message}`, reportId: entry.id })),
+      data: authors.map((entry) => ({ userId: entry.reporterId, type: 'REPORT_RESOLVED', title: `${access.name} a traité votre signalement`, body: `${context}\n${entry.message}`, reportId: entry.id })),
     }),
     // Les notifications de signalement de celui qui traite sont lues.
     prisma.notification.updateMany({ where: { reportId: { in: ids }, userId: access.id, readAt: null }, data: { readAt: now } }),
   ])
+  publishNotificationRefresh([...authors.map((entry) => entry.reporterId), access.id])
   res.json({ resolved: ids.length })
 })
